@@ -160,6 +160,22 @@ What is remembered is used only to refuse; it is never returned. Aliases and
 block ids of a file that has not been readable since the server started are
 not known, so they cannot be protected this way.
 
+Block ids follow the same rule in the write tools:
+
+- An id that belongs to a block in an unreadable file is in use. A write that
+  would give it to another block is refused (`document_unavailable` in the
+  preview; `id_conflict` if the file became unreadable after the preview),
+  and the server never derives it for a new block.
+- While any file is unreadable *and* has not been read since the server
+  started, an id chosen by the caller (`id` in `properties` or
+  `set_properties`) is refused with `document_unavailable`, because nobody
+  can say that file does not hold it. Ids the server derives itself
+  (`persist_id`, new blocks without an `id`) are tied to the file and
+  position being written and are still allowed.
+- `append_blocks` with a block reference whose file is unreadable, or whose
+  id occurs more than once, fails with `document_unavailable` or
+  `block_id_ambiguous`. The reference is not then tried as a page name.
+
 **Revisions.** A document's revision is the `sha256` of the bytes that were
 read. File metadata (device, inode, size, mtime, ctime) is used only to decide
 which files to read again, and the metadata kept for a file is that of the

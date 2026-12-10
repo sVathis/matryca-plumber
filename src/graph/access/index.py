@@ -241,6 +241,10 @@ class UnavailableDocument:
     names: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
     block_ids: frozenset[str] = frozenset()
+    # False when the file has not been readable since this index was built: its
+    # aliases and block ids are then simply not known, which is different from
+    # known to be none.
+    content_known: bool = False
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -363,16 +367,28 @@ class GraphIndex:
             names.append(day.isoformat())
         aliases: tuple[str, ...] = ()
         block_ids: frozenset[str] = frozenset()
+        content_known = False
         previous = self._unavailable.get(rel)
         if known is not None:
             names.append(known.title)
             aliases = known.aliases
             block_ids = frozenset(b.persisted_id for b in known.blocks if b.persisted_id)
+            # A file that was read but could not be parsed has ids nobody saw.
+            content_known = known.parse_error is None
         elif previous is not None:
             names += previous.names
             aliases, block_ids = previous.aliases, previous.block_ids
+            content_known = previous.content_known
         return UnavailableDocument(
-            rel, kind, title, day, reason, tuple(dict.fromkeys(names)), aliases, block_ids
+            rel,
+            kind,
+            title,
+            day,
+            reason,
+            tuple(dict.fromkeys(names)),
+            aliases,
+            block_ids,
+            content_known,
         )
 
     def _discover(
@@ -615,6 +631,13 @@ class GraphIndex:
     def unavailable_with_block_id(self, uuid: str) -> list[UnavailableDocument]:
         """Unreadable files in which a block with this id was last seen."""
         return [self._unavailable[rel] for rel in self._blocked_ids.get(uuid.strip().lower(), [])]
+
+    def unavailable_with_unknown_content(self) -> list[UnavailableDocument]:
+        """Unreadable files whose block ids are not known at all.
+
+        While there is one, nobody can say that a given id is unused in the graph.
+        """
+        return [entry for entry in self.unavailable_documents() if not entry.content_known]
 
     def unavailable_named(self, reference: str) -> list[UnavailableDocument]:
         """Unreadable files that hold the name ``reference`` resolves to."""

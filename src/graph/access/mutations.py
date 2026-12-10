@@ -62,7 +62,7 @@ from ..page_write_lock import page_rmw_lock
 from ..path_sandbox import PathTraversalSecurityError, assert_path_within_graph
 from ..post_write import emit_page_written
 from ..safety.write_policy import GraphReadOnlyError, ensure_graph_write_allowed, is_graph_read_only
-from .index import GraphIndex, build_document
+from .index import GraphIndex, UnavailableDocument, build_document
 from .layout import PageKind
 from .model import (
     BULLET_LINE,
@@ -298,6 +298,33 @@ def _find_block(
 # -- identities --------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _IdHolder:
+    """Why a block id cannot be given to a new block."""
+
+    message: str
+    unavailable: UnavailableDocument | None = None
+
+
+def _id_holder(index: GraphIndex, candidate: str) -> _IdHolder | None:
+    """Who already holds ``candidate``, in readable and in unreadable files alike.
+
+    This is the one place that decides whether an id is free. A block in a file
+    that cannot be read right now still owns its id: giving it to another block
+    would leave two blocks with one id as soon as that file is readable again.
+    """
+    if index.blocks_with_id(candidate):
+        return _IdHolder(f"id {candidate} is already used by another block")
+    held = index.unavailable_with_block_id(candidate)
+    if held:
+        return _IdHolder(
+            f"id {candidate} belongs to a block in {held[0].rel_path}, "
+            f"which exists but could not be read ({held[0].reason})",
+            held[0],
+        )
+    return None
+
+
 @dataclass
 class _Ids:
     """Reserve block ids for one mutation so none is used twice."""
@@ -308,12 +335,35 @@ class _Ids:
     _minted: int = 0
 
     def claim(self, value: str, where: str) -> str:
+        """Reserve an id the caller chose, if it is certain that no block has it."""
         candidate = value.strip().lower()
         if not UUID_TEXT.match(candidate):
             raise MutationError("invalid_property", f"{where}: id must be a valid UUID")
-        if candidate in self.new or self.index.blocks_with_id(candidate):
+        if candidate in self.new:
             raise MutationError(
                 "invalid_property", f"{where}: id {candidate} is already used by another block"
+            )
+        holder = _id_holder(self.index, candidate)
+        if holder is not None and holder.unavailable is None:
+            raise MutationError("invalid_property", f"{where}: {holder.message}")
+        if holder is not None and holder.unavailable is not None:
+            raise MutationError(
+                "document_unavailable",
+                f"{where}: {holder.message}; nothing is written",
+                path=holder.unavailable.rel_path,
+                reason=holder.unavailable.reason,
+            )
+        unknown = self.index.unavailable_with_unknown_content()
+        if unknown:
+            # A chosen id can only be accepted when every file's ids are known. (An id
+            # derived by mint() is tied to this file and position, so it cannot be in
+            # another file and needs no such guarantee.)
+            raise MutationError(
+                "document_unavailable",
+                f"{where}: cannot confirm that id {candidate} is unused while "
+                f"{unknown[0].rel_path} cannot be read ({unknown[0].reason}); nothing is written",
+                path=unknown[0].rel_path,
+                reason=unknown[0].reason,
             )
         self.new.append(candidate)
         return candidate
@@ -324,7 +374,7 @@ class _Ids:
             self._minted += 1
             name = f"matryca.graph.access:{self.seed}:{self._minted}"
             candidate = str(uuid_module.uuid5(uuid_module.NAMESPACE_URL, name))
-            if candidate not in self.new and not self.index.blocks_with_id(candidate):
+            if candidate not in self.new and _id_holder(self.index, candidate) is None:
                 self.new.append(candidate)
                 return candidate
 
@@ -547,9 +597,15 @@ def _commit(index: GraphIndex, change: _Change, dry_run: bool) -> dict[str, Any]
             locks.enter_context(page_rmw_lock(path))
             index.refresh()
             for new_id in change.new_ids:
-                if index.blocks_with_id(new_id):
+                holder = _id_holder(index, new_id)
+                if holder is not None:
+                    # Checked again under the lock, against readable and unreadable
+                    # files alike: either may have gained the id since the preview.
                     return error(
-                        "id_conflict", f"id {new_id} now belongs to another block", path=rel_path
+                        "id_conflict",
+                        f"{holder.message}; nothing was written",
+                        path=rel_path,
+                        id=new_id,
                     )
             if loaded is None:
                 _create_exclusive(index, path, after)
@@ -819,7 +875,23 @@ def append_blocks(
                 "invalid_parameter", "target must be a block ref or a page/journal ref"
             )
         _require_revision(target, "the target block", expected_sha256)
-        handle, _code = index.resolve_block(target)
+        handle, code = index.resolve_block(target)
+        if handle is None and code in ("document_unavailable", "block_id_ambiguous"):
+            # The target is a block reference that cannot be settled: its file is
+            # unreadable, or the id occurs more than once. It must not be read as
+            # the name of a page instead, which could be a different document.
+            holders = (
+                index.unavailable_with_block_id(parse_block_ref(target)[1])
+                if code == "document_unavailable"
+                else []
+            )
+            details = {"path": holders[0].rel_path, "reason": holders[0].reason} if holders else {}
+            raise MutationError(
+                code,
+                f"{target!r} is a block reference that cannot be resolved ({code}); "
+                "nothing is written",
+                **details,
+            )
         if handle is not None:
             loaded, parent = _find_block(index, target, expected_sha256, expected_block_sha256)
             if not parent.bulleted:

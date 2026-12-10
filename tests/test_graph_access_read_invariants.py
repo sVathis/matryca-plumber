@@ -1086,3 +1086,152 @@ def test_a_config_change_that_keeps_size_and_mtime_is_found_by_verify(tmp_path: 
     index.refresh(verify=True)
     assert index.layout.describe()["journals_directory"] == "diary"
     assert headings(service.query_blocks(index, {"source": "journals"})) == ["in the diary"]
+
+
+# -- write tools respect what the index knows about unreadable files -----------------
+
+
+HELD = "66666666-6666-4666-8666-666666666666"
+
+
+def test_an_id_held_by_an_unreadable_file_cannot_be_given_to_another_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    graph = small_graph(
+        tmp_path / "graph",
+        {
+            "pages/Holder.md": f"- holder block\n  id:: {HELD}\n",
+            "pages/Other.md": "- other block\n",
+        },
+    )
+    index = get_graph_index(graph)
+    unreadable(monkeypatch, "Holder.md")
+    (graph / "pages" / "Holder.md").write_text(
+        f"- holder block, edited\n  id:: {HELD}\n", encoding="utf-8"
+    )
+    index.refresh()
+    assert index.blocks_with_id(HELD) == [] and index.unavailable("pages/Holder.md") is not None
+    other_before = (graph / "pages" / "Other.md").read_bytes()
+
+    # An id chosen by the caller: refused in preview and when applying.
+    for dry_run in (True, False):
+        appended = mutations.append_blocks(
+            index, "Other", [{"text": "new", "properties": {"id": HELD}}], dry_run=dry_run
+        )
+        assert error_code(appended) == "document_unavailable", appended
+        assert appended["error"]["details"]["path"] == "pages/Holder.md"
+        created = mutations.create_page(
+            index,
+            title="Fresh",
+            blocks=[{"text": "x", "properties": {"id": HELD}}],
+            dry_run=dry_run,
+        )
+        assert error_code(created) == "document_unavailable"
+        updated = mutations.update_block(
+            index,
+            "pages/Other.md#L1",
+            set_properties={"id": HELD},
+            expected_sha256=index.document("pages/Other.md").sha256,  # type: ignore[union-attr]
+            dry_run=dry_run,
+        )
+        assert not updated["ok"]
+    assert (graph / "pages" / "Other.md").read_bytes() == other_before
+    assert not (graph / "pages" / "Fresh.md").exists()
+
+    # The check under the commit lock knows about unreadable files too.
+    assert mutations._id_holder(index, HELD).unavailable.rel_path == "pages/Holder.md"  # type: ignore[union-attr]
+    change = mutations._Change(
+        "append_blocks",
+        "pages/Late.md",
+        "page",
+        None,
+        f"- late\n  id:: {HELD}\n".encode(),
+        {},
+        [HELD],
+        None,
+    )
+    late = mutations._commit(index, change, dry_run=False)
+    assert error_code(late) == "id_conflict" and not (graph / "pages" / "Late.md").exists()
+
+    # A derived id never lands on the held one, and other writes still work.
+    derived = iter([HELD, "77777777-7777-4777-8777-777777777777"])
+    with monkeypatch.context() as patched:
+        patched.setattr(mutations.uuid_module, "uuid5", lambda *_args: next(derived))
+        assert mutations._Ids(index, "seed").mint() == "77777777-7777-4777-8777-777777777777"
+    assert mutations.append_blocks(index, "Other", [{"text": "plain"}], dry_run=True)["ok"]
+
+    # When the file is readable again the id is simply in use, as before.
+    monkeypatch.undo()
+    index.refresh()
+    taken = mutations.append_blocks(
+        index, "Other", [{"text": "new", "properties": {"id": HELD}}], dry_run=True
+    )
+    assert error_code(taken) == "invalid_property"
+    assert len(index.blocks_with_id(HELD)) == 1 and index.duplicate_ids() == {}
+
+
+def test_a_chosen_id_is_refused_while_a_never_read_file_could_hold_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    graph = small_graph(
+        tmp_path / "graph",
+        {
+            "pages/Hidden.md": f"- hidden block\n  id:: {HELD}\n",
+            "pages/Other.md": "- other block\n",
+        },
+    )
+    unreadable(monkeypatch, "Hidden.md")
+    index = get_graph_index(graph)  # Hidden.md has never been read by this index
+    assert [u.rel_path for u in index.unavailable_with_unknown_content()] == ["pages/Hidden.md"]
+    for dry_run in (True, False):
+        refused = mutations.append_blocks(
+            index, "Other", [{"text": "new", "properties": {"id": HELD}}], dry_run=dry_run
+        )
+        assert error_code(refused) == "document_unavailable"
+        assert refused["error"]["details"]["path"] == "pages/Hidden.md"
+    # An id the server derives is tied to the file and position, so it stays allowed.
+    assert mutations.update_block(
+        index,
+        "pages/Other.md#L1",
+        persist_id=True,
+        expected_sha256=index.document("pages/Other.md").sha256,  # type: ignore[union-attr]
+        dry_run=True,
+    )["ok"]
+
+
+def test_append_does_not_read_an_unresolvable_block_reference_as_a_page_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    graph = small_graph(
+        tmp_path / "graph",
+        {
+            "pages/Holder.md": f"- holder block\n  id:: {HELD}\n",
+            f"pages/{HELD}.md": "- a page whose title is that id\n",
+            "pages/Aliased.md": f"alias:: (({HELD}))\n\n- a page with the reference as alias\n",
+        },
+    )
+    index = get_graph_index(graph)
+    titled = graph / "pages" / f"{HELD}.md"
+    before = {path: path.read_bytes() for path in (titled, graph / "pages" / "Aliased.md")}
+    # Readable: the reference means the block.
+    preview = mutations.append_blocks(index, HELD, [{"text": "child"}], dry_run=True)
+    assert preview["ok"] and preview["path"] == "pages/Holder.md"
+
+    unreadable(monkeypatch, "Holder.md")
+    (graph / "pages" / "Holder.md").write_text(f"- edited\n  id:: {HELD}\n", encoding="utf-8")
+    index.refresh()
+    for target in (HELD, f"(({HELD}))"):
+        for dry_run in (True, False):
+            refused = mutations.append_blocks(index, target, [{"text": "child"}], dry_run=dry_run)
+            assert error_code(refused) == "document_unavailable", refused
+            assert refused["error"]["details"]["path"] == "pages/Holder.md"
+    assert {path: path.read_bytes() for path in before} == before
+
+    # The same id in two readable files is ambiguous, and is not a page name either.
+    monkeypatch.undo()
+    (graph / "pages" / "Twin.md").write_text(f"- twin\n  id:: {HELD}\n", encoding="utf-8")
+    index.refresh()
+    for dry_run in (True, False):
+        ambiguous = mutations.append_blocks(index, HELD, [{"text": "child"}], dry_run=dry_run)
+        assert error_code(ambiguous) == "block_id_ambiguous"
+    assert {path: path.read_bytes() for path in before} == before
