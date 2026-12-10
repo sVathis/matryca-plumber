@@ -1,0 +1,752 @@
+# ruff: noqa: E501 - literal fixtures read better unwrapped
+"""Invariants of the read-only surface of ``src.graph.access``.
+
+Three groups, all on temporary synthetic graphs:
+
+* reading: the byte ceiling is enforced on the bytes that are read, a file that
+  cannot be re-read is never answered from an earlier parse, and file metadata
+  is only a hint for what to re-read;
+* paging: a cursor is honoured only for the graph state, the index instance and
+  the arguments it was issued for;
+* size: every result stays under the response ceiling, and whatever was left
+  out is either on a later page or marked as truncated with its total.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import pytest
+from src.graph.access import index as index_module
+from src.graph.access import mutations, reader, service
+from src.graph.access.index import GraphIndex, get_graph_index, reset_graph_indexes_for_tests
+from src.graph.access.reader import DocumentReadError, read_document_bytes, stat_hint
+
+from tests.graph_access_support import CONFIG, build_graph
+
+DAY = "journals/2031_01_10.md"
+OTHER = "journals/2031_01_12.md"
+
+
+@pytest.fixture(autouse=True)
+def _fresh_indexes() -> None:
+    reset_graph_indexes_for_tests()
+
+
+def small_graph(root: Path, files: dict[str, str]) -> Path:
+    return build_graph(root, {"logseq/config.edn": CONFIG, **files})
+
+
+@pytest.fixture
+def graph(tmp_path: Path) -> Path:
+    return small_graph(
+        tmp_path / "graph",
+        {
+            DAY: "- alpha one\n- alpha two\n",
+            OTHER: "- beta one\n- beta two\n- beta three\n",
+            "pages/Hub.md": "- hub block\n",
+        },
+    )
+
+
+def error_code(result: dict[str, Any]) -> str:
+    assert not result["ok"], result
+    return str(result["error"]["code"])
+
+
+def headings(result: dict[str, Any]) -> list[str]:
+    assert result["ok"], result
+    return [item["heading"] for item in result["items"]]
+
+
+def assert_within_ceiling(result: dict[str, Any]) -> None:
+    assert service.json_bytes(result) <= service.MAX_RESPONSE_BYTES, service.json_bytes(result)
+
+
+# -- reading: bounded, stable, never stale ---------------------------------------
+
+
+def test_unchanged_files_are_not_read_again(graph: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    index = get_graph_index(graph)
+    generation = index.generation
+    reads: list[Path] = []
+    original = index_module.read_document_bytes
+
+    def counting(path: Path, root: Path, **kwargs: Any) -> Any:
+        reads.append(path)
+        return original(path, root, **kwargs)
+
+    monkeypatch.setattr(index_module, "read_document_bytes", counting)
+    index.refresh()
+    assert reads == [] and index.generation == generation and index.last_stats.parsed == 0
+
+
+def test_a_touched_file_with_the_same_bytes_is_not_a_new_revision(graph: Path) -> None:
+    index = get_graph_index(graph)
+    generation, revision = index.generation, index.document(DAY).sha256  # type: ignore[union-attr]
+    later = time.time_ns() + 5_000_000_000
+    os.utime(graph / DAY, ns=(later, later))
+    index.refresh()
+    doc = index.document(DAY)
+    assert doc is not None and doc.sha256 == revision and doc.mtime_ns == later
+    assert index.generation == generation and index.last_stats.parsed == 0
+
+
+def test_reader_enforces_the_ceiling_on_the_bytes_it_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "graph"
+    (root / "pages").mkdir(parents=True)
+    path = root / "pages" / "big.md"
+    path.write_bytes(b"x" * 5000)
+    with pytest.raises(DocumentReadError) as too_large:
+        read_document_bytes(path, root, max_bytes=100)
+    assert too_large.value.reason == reader.TOO_LARGE
+
+    # The size seen at open is under the limit, but the file is longer when it is read:
+    # the limit still holds, and no more than the limit plus one byte is ever requested.
+    real_fstat = os.fstat
+    calls = {"fstat": 0}
+    requested: list[int] = []
+
+    class Shrunk:
+        def __init__(self, info: os.stat_result) -> None:
+            self._info = info
+
+        def __getattr__(self, name: str) -> Any:
+            return 50 if name == "st_size" else getattr(self._info, name)
+
+    def lying_fstat(descriptor: int) -> Any:
+        calls["fstat"] += 1
+        info = real_fstat(descriptor)
+        return Shrunk(info) if calls["fstat"] == 1 else info
+
+    real_read = os.read
+
+    def recording_read(descriptor: int, count: int) -> bytes:
+        requested.append(count)
+        return real_read(descriptor, count)
+
+    monkeypatch.setattr(reader.os, "fstat", lying_fstat)
+    monkeypatch.setattr(reader.os, "read", recording_read)
+    with pytest.raises(DocumentReadError) as grew:
+        read_document_bytes(path, root, max_bytes=100)
+    assert grew.value.reason == reader.TOO_LARGE
+    assert sum(requested) <= 101
+
+
+def test_a_file_that_grows_after_discovery_is_unavailable_not_read_whole(
+    graph: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(index_module, "MAX_DOCUMENT_BYTES", 200)
+    index = get_graph_index(graph)
+    assert index.document(DAY) is not None
+    discover = GraphIndex._discover
+
+    def discover_then_grow(self: GraphIndex, *args: Any) -> Any:
+        found = discover(self, *args)
+        with (graph / DAY).open("ab") as handle:
+            handle.write(b"- grown\n" * 100)
+        return found
+
+    monkeypatch.setattr(GraphIndex, "_discover", discover_then_grow)
+    (graph / DAY).write_text("- alpha changed\n", encoding="utf-8")
+    index.refresh()
+    assert index.document(DAY) is None
+    blocked = index.unavailable(DAY)
+    assert blocked is not None and blocked.reason == reader.TOO_LARGE
+    assert headings(service.query_blocks(index, {"text": "alpha"})) == []
+
+
+def test_a_file_changed_while_it_is_read_is_retried_then_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "graph"
+    (root / "pages").mkdir(parents=True)
+    path = root / "pages" / "busy.md"
+    path.write_bytes(b"- first\n")
+    real_read = os.read
+    state = {"interfere": 1}
+
+    def read_while_another_writer_saves(descriptor: int, count: int) -> bytes:
+        data = real_read(descriptor, count)
+        if data and state["interfere"] > 0:
+            state["interfere"] -= 1
+            with path.open("ab") as handle:
+                handle.write(b"- written during the read\n")
+        return data
+
+    monkeypatch.setattr(reader.os, "read", read_while_another_writer_saves)
+    result = read_document_bytes(path, root)
+    # The first attempt saw a file that changed under it; the bytes returned are one
+    # whole later revision, and the hint describes exactly that revision.
+    assert result.data == path.read_bytes() == b"- first\n- written during the read\n"
+    assert result.hint == stat_hint(os.lstat(path))
+
+    # A writer that saves once during every attempt: no attempt sees a stable file.
+    real_fstat = os.fstat
+    calls = {"fstat": 0}
+
+    def fstat_then_save(descriptor: int) -> os.stat_result:
+        info = real_fstat(descriptor)
+        calls["fstat"] += 1
+        if calls["fstat"] % 2 == 1:  # the stat taken right after opening
+            with path.open("ab") as handle:
+                handle.write(b"- one more save\n")
+        return info
+
+    monkeypatch.setattr(reader.os, "fstat", fstat_then_save)
+    with pytest.raises(DocumentReadError) as unstable:
+        read_document_bytes(path, root, attempts=3)
+    assert unstable.value.reason == reader.UNSTABLE and calls["fstat"] == 6
+
+
+def test_a_failed_reread_drops_the_record_and_says_so(
+    graph: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = get_graph_index(graph)
+    assert headings(service.query_blocks(index, {"text": "alpha"})) == ["alpha one", "alpha two"]
+    generation = index.generation
+    original = index_module.read_document_bytes
+
+    def failing(path: Path, root: Path, **kwargs: Any) -> Any:
+        if path.name == Path(DAY).name:
+            raise DocumentReadError(reader.READ_FAILED)
+        return original(path, root, **kwargs)
+
+    monkeypatch.setattr(index_module, "read_document_bytes", failing)
+    (graph / DAY).write_text("- alpha rewritten by a sync client\n", encoding="utf-8")
+    index.refresh()
+
+    # The earlier parse is gone: not the old text, not its hash, not its blocks.
+    assert index.document(DAY) is None and index.journal(date(2031, 1, 10)) is None
+    assert index.generation > generation
+    found = service.query_blocks(index, {"text": "alpha"})
+    assert headings(found) == []
+    assert found["unavailable_documents"] == [{"path": DAY, "reason": "read_failed"}]
+
+    overview = service.graph_overview(index)
+    assert overview["counts"]["unavailable_documents"] == 1
+    assert overview["diagnostics"]["unavailable_documents"] == [
+        {"path": DAY, "reason": "read_failed"}
+    ]
+
+    listing = service.list_pages(
+        index,
+        kind="journal",
+        date_from="2031-01-09",
+        date_to="2031-01-12",
+        include_missing_dates=True,
+    )
+    assert [(i["journal_date"], i["status"]) for i in listing["items"]] == [
+        ("2031-01-09", "missing"),
+        ("2031-01-10", "unavailable"),
+        ("2031-01-11", "missing"),
+        ("2031-01-12", "ok"),
+    ]
+    for read in (
+        service.read_pages(index, refs=["2031-01-10"]),
+        service.read_pages(index, date_from="2031-01-10", date_to="2031-01-10"),
+    ):
+        (item,) = read["items"]
+        assert item["status"] == "unavailable" and item["reason"] == "read_failed"
+        assert "markdown" not in item and "sha256" not in item
+    assert error_code(service.get_block(index, f"{DAY}#L1")) == "document_unavailable"
+    assert error_code(service.get_references(index, "2031-01-10")) == "document_unavailable"
+    resolved = service.resolve_reference(index, "2031-01-10")
+    assert resolved["journal"]["exists"] is True and resolved["journal"]["readable"] is False
+    assert resolved["matches"] == [] and resolved["unavailable"][0]["path"] == DAY
+    assert resolved["safe_to_create_page"] is False
+
+    # A write must not treat the unreadable journal as a missing one and create over it.
+    for create in (False, True):
+        refused = mutations.append_blocks(
+            index, "2031-01-10", [{"text": "x"}], create_journal_if_missing=create
+        )
+        assert error_code(refused) == "document_unavailable"
+    assert (graph / DAY).read_text(encoding="utf-8") == "- alpha rewritten by a sync client\n"
+
+    # Once the file can be read again it comes back, with the new content.
+    monkeypatch.setattr(index_module, "read_document_bytes", original)
+    index.refresh()
+    assert headings(service.query_blocks(index, {"text": "alpha"})) == [
+        "alpha rewritten by a sync client"
+    ]
+    assert index.unavailable_documents() == []
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a non-regular file type")
+def test_a_path_that_stops_being_a_regular_file_is_unavailable(graph: Path) -> None:
+    index = get_graph_index(graph)
+    assert index.document(DAY) is not None
+    (graph / DAY).unlink()
+    os.mkfifo(graph / DAY)  # opening it for reading would block without O_NONBLOCK
+    index.refresh()
+    assert index.document(DAY) is None
+    blocked = index.unavailable(DAY)
+    assert blocked is not None and blocked.reason == reader.NOT_REGULAR
+    assert headings(service.query_blocks(index, {"text": "alpha"})) == []
+
+
+def test_same_size_replacement_with_a_restored_mtime_is_noticed(graph: Path) -> None:
+    index = get_graph_index(graph)
+    path = graph / DAY
+    before = os.lstat(path)
+    replacement = path.with_name("incoming.tmp")
+    replacement.write_text("- gamma one\n- gamma two\n", encoding="utf-8")
+    assert replacement.stat().st_size == before.st_size
+    os.replace(replacement, path)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = os.lstat(path)
+    assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+    index.refresh()
+    assert headings(service.query_blocks(index, {"page": "2031-01-10"})) == [
+        "gamma one",
+        "gamma two",
+    ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="ctime is a creation time on Windows")
+def test_same_size_rewrite_in_place_with_a_restored_mtime_is_noticed(graph: Path) -> None:
+    index = get_graph_index(graph)
+    path = graph / DAY
+    before = os.lstat(path)
+    time.sleep(0.05)  # let the filesystem clock move so the ctime can differ
+    with path.open("r+b") as handle:
+        handle.write(b"- gamma one\n- gamma two\n")
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = os.lstat(path)
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (
+        before.st_ino,
+        before.st_size,
+        before.st_mtime_ns,
+    )
+    index.refresh()
+    assert headings(service.query_blocks(index, {"page": "2031-01-10"})) == [
+        "gamma one",
+        "gamma two",
+    ]
+
+
+def test_verify_rereads_every_file_whatever_the_metadata_says(
+    graph: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = get_graph_index(graph)
+    # Model a filesystem whose metadata does not move at all when a file changes.
+    monkeypatch.setattr(index_module, "stat_hint", lambda info: (0, 0, 0, 0, 0))
+    monkeypatch.setattr(reader, "stat_hint", lambda info: (0, 0, 0, 0, 0))
+    index.refresh(verify=True)
+    generation = index.generation
+    (graph / DAY).write_text("- delta one\n- delta two\n", encoding="utf-8")
+
+    index.refresh()
+    assert headings(service.query_blocks(index, {"page": "2031-01-10"})) == [
+        "alpha one",
+        "alpha two",
+    ]
+    assert service.graph_overview(index)["diagnostics"]["verified"] is False
+
+    index.refresh(verify=True)
+    assert headings(service.query_blocks(index, {"page": "2031-01-10"})) == [
+        "delta one",
+        "delta two",
+    ]
+    assert index.generation > generation
+    diagnostics = service.graph_overview(index)["diagnostics"]
+    assert diagnostics["verified"] is True and diagnostics["changed_without_stat_change"] == [DAY]
+
+    # A verified refresh that finds nothing new changes nothing.
+    generation = index.generation
+    index.refresh(verify=True)
+    assert index.generation == generation and index.last_stats.changed_without_stat_change == []
+
+
+# -- paging: a cursor belongs to one snapshot and one call -------------------------
+
+
+EVERYTHING = {"depth": {"min": 0}}
+
+
+def test_cursor_is_refused_after_an_insert_a_delete_or_an_edit(graph: Path) -> None:
+    def first_page() -> tuple[GraphIndex, dict[str, Any]]:
+        index = get_graph_index(graph)
+        page = service.query_blocks(index, EVERYTHING, limit=2)
+        assert page["next_cursor"] and page["stopped_by"] == "limit"
+        return index, page
+
+    def changes() -> list[Any]:
+        return [
+            # insert before the offset: without the check, 'alpha two' would be returned twice
+            lambda: (graph / "journals" / "2031_01_01.md").write_text(
+                "- earlier\n", encoding="utf-8"
+            ),
+            # delete before the offset: without the check, 'beta one' would be skipped
+            lambda: (graph / DAY).unlink(),
+            # edit in place
+            lambda: (graph / OTHER).write_text(
+                "- beta one\n- beta 2\n- beta three\n", encoding="utf-8"
+            ),
+        ]
+
+    for change in changes():
+        index, page = first_page()
+        change()
+        index.refresh()
+        expired = service.query_blocks(index, EVERYTHING, limit=2, cursor=page["next_cursor"])
+        assert error_code(expired) == "cursor_expired"
+        assert expired["error"]["details"]["graph_generation"] == index.generation
+        assert "without a cursor" in expired["error"]["message"]
+        # Starting again gives one consistent listing: nothing twice, nothing missing.
+        collected: list[str] = []
+        cursor = None
+        while True:
+            again = service.query_blocks(index, EVERYTHING, limit=2, cursor=cursor)
+            collected += [item["ref"] for item in again["items"]]
+            cursor = again["next_cursor"]
+            if cursor is None:
+                break
+        whole = service.query_blocks(index, EVERYTHING, limit=500)
+        assert collected == [item["ref"] for item in whole["items"]]
+        assert len(set(collected)) == len(collected) == whole["total"]
+
+
+def test_read_pages_cursor_is_refused_when_the_page_changed(graph: Path) -> None:
+    index = get_graph_index(graph)
+    (graph / OTHER).write_text("".join(f"- line {n:03d}\n" for n in range(60)), encoding="utf-8")
+    index.refresh()
+    first = service.read_pages(index, refs=["2031-01-12"], max_chars=200)
+    assert first["items"][0]["truncated"] and first["stopped_by"] == "max_chars"
+    # A line is inserted above the place where the cursor would resume.
+    text = (graph / OTHER).read_text(encoding="utf-8")
+    (graph / OTHER).write_text("- inserted at the top\n" + text, encoding="utf-8")
+    index.refresh()
+    resumed = service.read_pages(
+        index, refs=["2031-01-12"], max_chars=200, cursor=first["next_cursor"]
+    )
+    assert error_code(resumed) == "cursor_expired"
+
+
+def test_cursor_is_refused_for_other_arguments_but_not_for_another_page_size(graph: Path) -> None:
+    index = get_graph_index(graph)
+    page = service.query_blocks(index, EVERYTHING, limit=2)
+    cursor = page["next_cursor"]
+    other_filter = service.query_blocks(index, {"text": "beta"}, limit=2, cursor=cursor)
+    assert error_code(other_filter) == "cursor_mismatch"
+    other_order = service.query_blocks(index, EVERYTHING, descending=True, limit=2, cursor=cursor)
+    assert error_code(other_order) == "cursor_mismatch"
+    other_tool = service.list_pages(index, cursor=cursor)
+    assert error_code(other_tool) == "cursor_mismatch"
+    other_target = service.read_pages(index, refs=["2031-01-12"], max_chars=200)
+    assert error_code(service.read_pages(index, refs=["2031-01-10"], cursor=cursor)) in {
+        "cursor_mismatch",
+        "invalid_cursor",
+    }
+    assert other_target["ok"]
+    # Page size and text budget do not decide which entries exist or their order.
+    wider = service.query_blocks(index, EVERYTHING, limit=3, max_chars=500, cursor=cursor)
+    assert [i["heading"] for i in page["items"]] == ["hub block", "alpha one"]
+    assert [i["heading"] for i in wider["items"]] == ["alpha two", "beta one", "beta two"]
+
+
+def test_cursor_is_refused_after_a_restart(graph: Path) -> None:
+    index = get_graph_index(graph)
+    page = service.query_blocks(index, EVERYTHING, limit=2)
+    reset_graph_indexes_for_tests()  # a new process builds a new index over the same files
+    restarted = get_graph_index(graph)
+    assert restarted.generation == index.generation  # the counter alone would not tell them apart
+    refused = service.query_blocks(restarted, EVERYTHING, limit=2, cursor=page["next_cursor"])
+    assert error_code(refused) == "cursor_expired"
+
+
+def test_cursor_survives_when_nothing_changed(graph: Path) -> None:
+    index = get_graph_index(graph)
+    page = service.query_blocks(index, EVERYTHING, limit=2)
+    later = time.time_ns() + 5_000_000_000
+    os.utime(graph / DAY, ns=(later, later))  # touched, same bytes
+    index.refresh()
+    assert service.query_blocks(index, EVERYTHING, limit=2, cursor=page["next_cursor"])["ok"]
+
+
+@pytest.mark.parametrize("cursor", ["1", "0:12", "abc", "a.b.c.d", "x.1.y.-1", "x.1.y.1-2", "...."])
+def test_malformed_cursors_are_rejected(graph: Path, cursor: str) -> None:
+    index = get_graph_index(graph)
+    assert error_code(service.query_blocks(index, EVERYTHING, cursor=cursor)) == "invalid_cursor"
+    assert error_code(service.list_pages(index, cursor=cursor)) == "invalid_cursor"
+    assert (
+        error_code(service.read_pages(index, refs=["2031-01-10"], cursor=cursor))
+        == "invalid_cursor"
+    )
+    assert error_code(service.get_references(index, "Hub", cursor=cursor)) == "invalid_cursor"
+
+
+# -- size: every result is bounded, and says what it left out ----------------------
+
+
+def test_large_outline_is_paged_by_top_level_block_under_the_ceiling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    roots = 400
+    text = "".join(
+        f"- root {n:04d}\n\t- child a of {n:04d}\n\t- child b of {n:04d}\n" for n in range(roots)
+    )
+    graph = small_graph(tmp_path / "graph", {"pages/Outline.md": text})
+    monkeypatch.setattr(service, "MAX_RESPONSE_BYTES", 24_000)
+    index = get_graph_index(graph)
+    seen: list[str] = []
+    children = 0
+    cursor = None
+    calls = 0
+    while True:
+        page = service.read_pages(index, refs=["Outline"], content="outline", cursor=cursor)
+        assert page["ok"], page
+        assert_within_ceiling(page)
+        calls += 1
+        (item,) = page["items"]
+        for node in item["outline"]:
+            seen.append(node["heading"])
+            assert "children_truncated" not in node
+            children += len(node["children"])
+        cursor = page["next_cursor"]
+        assert item["truncated"] is (cursor is not None)
+        if cursor is None:
+            break
+        assert page["stopped_by"] == "response_bytes"
+    assert calls > 3
+    assert seen == [f"root {n:04d}" for n in range(roots)] and children == 2 * roots
+
+
+def test_one_oversized_subtree_is_pruned_with_markers_and_still_makes_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = (
+        "- only root\n" + "".join(f"\t- child {n:04d}\n" for n in range(1500)) + "- second root\n"
+    )
+    graph = small_graph(tmp_path / "graph", {"pages/Wide.md": text})
+    monkeypatch.setattr(service, "MAX_RESPONSE_BYTES", 24_000)
+    index = get_graph_index(graph)
+    first = service.read_pages(index, refs=["Wide"], content="outline")
+    assert_within_ceiling(first)
+    (root,) = first["items"][0]["outline"]
+    assert root["heading"] == "only root" and root["child_count"] == 1500
+    assert root["children_truncated"] is True and root["children_total"] == 1500
+    assert 0 < len(root["children"]) < 1500
+    assert [c["heading"] for c in root["children"]] == [
+        f"child {n:04d}" for n in range(len(root["children"]))
+    ]
+    # The next page continues with the next top-level block instead of repeating this one.
+    second = service.read_pages(
+        index, refs=["Wide"], content="outline", cursor=first["next_cursor"]
+    )
+    assert [n["heading"] for n in second["items"][0]["outline"]] == ["second root"]
+    assert second["next_cursor"] is None
+
+
+def test_context_lists_are_capped_with_totals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = "- parent\n" + "".join(f"\t- child {n:02d}\n" for n in range(12))
+    text += "".join(f"- sibling {n:02d}\n" for n in range(9))
+    graph = small_graph(tmp_path / "graph", {"pages/Lists.md": text})
+    monkeypatch.setattr(service, "MAX_INCLUDE_ITEMS", 5)
+    index = get_graph_index(graph)
+    block = service.get_block(
+        index, "pages/Lists.md#L1", include=["children", "following_siblings", "ancestors"]
+    )["block"]
+    assert len(block["children"]) == 5 and block["children_truncated"] is True
+    assert block["children_total"] == 12 == block["child_count"]
+    assert len(block["following_siblings"]) == 5 and block["following_siblings_total"] == 9
+    assert block["ancestors"] == [] and "ancestors_truncated" not in block
+    found = service.query_blocks(index, {"text": "parent"}, include=["children"])["items"][0]
+    assert found["children_total"] == 12 and len(found["children"]) == 5
+
+
+def test_high_degree_references_are_paged_in_every_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    linkers = 120
+    targets = 90
+    assets = 40
+    files = {
+        "pages/Hub.md": "ref:: "
+        + ", ".join(f"[[Target {n:03d}]]" for n in range(5))
+        + "\n\n"
+        + "".join(
+            f"- to [[Target {n:03d}]] ![a](../assets/file_{n % assets:03d}.pdf)\n"
+            for n in range(targets)
+        ),
+        "pages/Property Linker.md": "related:: [[Hub]]\n\n- body\n",
+    }
+    for n in range(linkers):
+        files[f"journals/2031_03_{n % 28 + 1:02d}.md"] = (
+            files.get(f"journals/2031_03_{n % 28 + 1:02d}.md", "")
+            + f"- entry {n:03d} mentions [[Hub]]\n"
+        )
+    graph = small_graph(tmp_path / "graph", files)
+    monkeypatch.setattr(service, "MAX_RESPONSE_BYTES", 30_000)
+    index = get_graph_index(graph)
+    collected: dict[str, list[str]] = {
+        "incoming": [],
+        "page_level": [],
+        "pages": [],
+        "attachments": [],
+    }
+    cursor = None
+    calls = 0
+    totals: dict[str, Any] = {}
+    while True:
+        page = service.get_references(index, "Hub", limit=25, cursor=cursor)
+        assert page["ok"], page
+        assert_within_ceiling(page)
+        calls += 1
+        seen_totals = {
+            "incoming": page["incoming_total"],
+            "page_level": page["incoming_page_level_total"],
+            **page["outgoing_totals"],
+        }
+        assert totals in ({}, seen_totals)
+        totals = seen_totals
+        assert all(len(part) <= 25 for part in (page["incoming"], page["outgoing"]["pages"]))
+        collected["incoming"] += [item["ref"] for item in page["incoming"]]
+        collected["page_level"] += [
+            item["document"]["path"] for item in page["incoming_page_level"]
+        ]
+        collected["pages"] += [item["name"] for item in page["outgoing"]["pages"]]
+        collected["attachments"] += [item["path"] for item in page["outgoing"]["attachments"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            assert page["stopped_by"] is None
+            break
+        assert page["stopped_by"] in {"limit", "response_bytes"}
+    assert calls > 4
+    assert totals == {
+        "incoming": linkers,
+        "page_level": 1,
+        "pages": targets,
+        "blocks": 0,
+        "attachments": assets,
+    }
+    assert len(collected["incoming"]) == len(set(collected["incoming"])) == linkers
+    assert collected["page_level"] == ["pages/Property Linker.md"]
+    assert collected["pages"] == [f"Target {n:03d}" for n in range(targets)]
+    assert sorted(collected["attachments"]) == [f"assets/file_{n:03d}.pdf" for n in range(assets)]
+
+
+def test_origins_of_one_reference_are_capped_with_a_total(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    text = "".join(f"- again [[Same Target]] {n}\n" for n in range(30))
+    graph = small_graph(tmp_path / "graph", {"pages/Repeats.md": text})
+    monkeypatch.setattr(service, "MAX_INCLUDE_ITEMS", 7)
+    index = get_graph_index(graph)
+    (entry,) = service.get_references(index, "Repeats", direction="outgoing")["outgoing"]["pages"]
+    assert len(entry["from"]) == 7 and entry["from_truncated"] is True and entry["from_total"] == 30
+
+
+def join_markdown(pages: list[dict[str, Any]]) -> str:
+    """Rejoin the pieces of one file exactly as the contract describes."""
+    text = ""
+    previous_partial = False
+    for position, page in enumerate(pages):
+        (item,) = page["items"]
+        if position and not previous_partial:
+            text += "\n"
+        text += item["markdown"]
+        previous_partial = "last_line_to_char" in item.get("markdown_partial", {})
+    return text
+
+
+def test_worst_case_json_line_is_returned_in_pieces_under_the_real_ceiling(tmp_path: Path) -> None:
+    # Control characters take six bytes each in JSON; quotes and backslashes take two.
+    hostile = "\x01" * 90_000 + '"\\' * 20_000
+    body = f"- before\n- {hostile}\n- after\n"
+    graph = small_graph(tmp_path / "graph", {"pages/Hostile.md": body})
+    index = get_graph_index(graph)
+    pages: list[dict[str, Any]] = []
+    cursor = None
+    while True:
+        page = service.read_pages(index, refs=["Hostile"], max_chars=60_000, cursor=cursor)
+        assert page["ok"], page
+        assert_within_ceiling(page)
+        pages.append(page)
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert len(pages) > 3
+    assert any("last_line_to_char" in p["items"][0].get("markdown_partial", {}) for p in pages)
+    assert join_markdown(pages) == body.rstrip("\n")
+
+
+def test_oversized_block_and_property_are_cut_with_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    long_value = "v" * 30_000
+    long_text = "\n".join(f"  line {n} " + "t" * 200 for n in range(400))
+    body = f"- record\n  note:: {long_value}\n- big block\n{long_text}\n- small\n"
+    graph = small_graph(tmp_path / "graph", {"pages/Big.md": body})
+    monkeypatch.setattr(service, "MAX_RESPONSE_BYTES", 20_000)
+    index = get_graph_index(graph)
+
+    summary = service.query_blocks(index, {"page": "Big"}, limit=1)
+    assert_within_ceiling(summary)
+    (record,) = summary["items"]
+    (note,) = [p for p in record["properties"] if p["key"] == "note"]
+    assert note["value_truncated"] is True and note["value_chars"] == 30_000
+    assert long_value.startswith(note["value"]) and "properties" in record["truncated_fields"]
+    assert summary["next_cursor"] is not None  # the other blocks are on later pages
+
+    block = service.get_block(index, "pages/Big.md#L3")
+    assert_within_ceiling(block)
+    cut = block["block"]
+    assert cut["markdown_truncated"] is True and "markdown" in cut["truncated_fields"]
+    assert cut["markdown"] and body.split("\n", 2)[2].startswith(cut["markdown"])
+    # The lines are still reported, so the whole text can be read with read_pages.
+    assert cut["lines"] == {"start": 3, "end": 403, "subtree_end": 403}
+
+    full = service.query_blocks(index, {"page": "Big"}, detail="full", limit=50)
+    assert_within_ceiling(full)
+    assert full["total"] == 3 and len(full["items"]) < 3 and full["next_cursor"]
+    assert full["stopped_by"] in {"max_chars", "response_bytes"}
+
+
+def test_page_listing_is_paged_by_bytes_as_well_as_by_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = {f"pages/Page {n:03d}.md": f"note:: {'n' * 300}\n\n- body {n}\n" for n in range(120)}
+    graph = small_graph(tmp_path / "graph", files)
+    monkeypatch.setattr(service, "MAX_RESPONSE_BYTES", 16_000)
+    index = get_graph_index(graph)
+    titles: list[str] = []
+    cursor = None
+    while True:
+        page = service.list_pages(index, kind="page", limit=500, cursor=cursor)
+        assert page["ok"] and page["total"] == 120
+        assert_within_ceiling(page)
+        titles += [item["title"] for item in page["items"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+        assert page["stopped_by"] == "response_bytes"
+    assert titles == [f"Page {n:03d}" for n in range(120)]
+
+
+def test_a_result_over_the_ceiling_becomes_a_typed_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    @service.bounded
+    def unforeseen() -> dict[str, Any]:
+        return service.ok(blob="x" * 5000)
+
+    assert unforeseen()["ok"] is True
+    monkeypatch.setattr(service, "MAX_RESPONSE_BYTES", 1000)
+    refused = unforeseen()
+    assert error_code(refused) == "response_too_large"
+    assert refused["error"]["details"]["max_response_bytes"] == 1000
+
+
+def test_overview_reports_the_limits_it_enforces(graph: Path) -> None:
+    limits = service.graph_overview(get_graph_index(graph))["limits"]
+    assert limits["max_response_bytes"] == service.MAX_RESPONSE_BYTES
+    assert limits["max_include_items"] == service.MAX_INCLUDE_ITEMS
+    assert limits["max_document_bytes"] == index_module.MAX_DOCUMENT_BYTES

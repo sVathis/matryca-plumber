@@ -23,6 +23,7 @@ src/graph/access/          new; no upstream file edited
   textnorm.py   accent- and case-insensitive folding
   layout.py     directories and journal date formats from logseq/config.edn
   model.py      DocumentRecord, BlockRecord, reference extraction
+  reader.py     one bounded, identity-checked read of a regular file
   index.py      discovery, parsing, stat-validated in-process index
   query.py      filter expressions, date semantics
   service.py    read operations returning structured results
@@ -50,9 +51,29 @@ hashed, so provenance cannot drift.
 process and updated by the daemon's file watcher, which the stdio server does
 not run. An index that never refreshes is wrong for a graph that Logseq and a
 sync client also edit. `GraphIndex.refresh` re-stats every file on each tool
-call and re-parses only those whose size or nanosecond mtime changed. It also
-honours `:pages-directory` and `:journals-directory`, which the parser's own
-discovery hard-codes.
+call and re-reads only those whose stat hint (device, inode, size, mtime,
+ctime) changed. It also honours `:pages-directory` and `:journals-directory`,
+which the parser's own discovery hard-codes.
+
+The stat hint decides only what to read again. A document's revision is the
+SHA-256 of the bytes read, and `refresh(verify=True)` re-reads everything for
+filesystems whose metadata cannot be trusted. Every read goes through
+`reader.read_document_bytes`: the file is opened without following a link, its
+type and size are checked on the descriptor, at most the limit plus one byte is
+read, and the bytes are kept only if the file was the same before and after the
+read and the name still leads to it inside the graph. A file that fails any of
+this loses its record at once and is reported as unavailable; an earlier parse
+is never served in its place.
+
+**Cursors name a snapshot.** A cursor carries the index instance, the
+generation and a digest of the call's arguments. The generation moves only
+when content changes, so paging survives an untouched graph and is refused,
+with an instruction to restart, as soon as offsets could mean something else.
+
+**Every read result has a byte ceiling.** `service` pages and truncates
+against the serialized size of what it returns, not only against the Markdown
+character budget, and marks each cut. `service.bounded` turns anything that
+still exceeds the ceiling into an error.
 
 Measured on a 174-file, 1,538-block graph: first build 4.9 s, later refresh
 0.07 s, a property query 0.02 s. The cache is in memory only.

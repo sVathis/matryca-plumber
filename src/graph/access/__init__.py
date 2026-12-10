@@ -11,7 +11,8 @@ Layering (each module depends only on the ones above it):
 ``textnorm``  Unicode folding for accent- and case-insensitive matching.
 ``layout``    Graph configuration: directories, journal date formats, titles.
 ``model``     Immutable document and block records with source provenance.
-``index``     Discovery, parsing and a stat-validated in-process cache.
+``reader``    One bounded, identity-checked read of a regular file.
+``index``     Discovery, parsing and an in-process cache; unreadable files are reported.
 ``query``     Filter expressions (AND/OR/NOT) and date semantics.
 ``service``   Read operations returning structured results.
 ``mutations`` Guarded, localized writes with dry-run previews.

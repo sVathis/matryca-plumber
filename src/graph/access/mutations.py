@@ -836,6 +836,16 @@ def append_blocks(
                 )
             doc = resolution.doc
             if doc is None:
+                blocked = index.unavailable_named(target)
+                if blocked:
+                    # The file exists but could not be read; it is not a missing journal.
+                    raise MutationError(
+                        "document_unavailable",
+                        f"{blocked[0].rel_path} exists but could not be read "
+                        f"({blocked[0].reason}); nothing is written",
+                        path=blocked[0].rel_path,
+                        reason=blocked[0].reason,
+                    )
                 day = index.layout.parse_date_reference(target)
                 if day is None or _is_locator(target):
                     raise MutationError(

@@ -2,20 +2,25 @@
 
 The graph may be edited by Logseq or a sync client at any time, and the MCP
 stdio process has no file watcher. ``GraphIndex.refresh`` therefore re-stats
-every discovered file on each call and re-parses only files whose size or
-nanosecond mtime changed. Nothing is persisted and nothing is written to the
-graph.
+every discovered file on each call and re-reads only files whose stat hint
+(device, inode, size, mtime, ctime) changed. The hint only decides what to
+re-read; a document's revision is the SHA-256 of the bytes that were read.
+
+A file that cannot be read as one stable, bounded, regular file is never served
+from an earlier parse: its record is dropped and it is listed as unavailable
+with a reason. Nothing is persisted and nothing is written to the graph.
 """
 
 from __future__ import annotations
 
 import hashlib
 import os
+import secrets
 import stat as stat_module
 import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -23,11 +28,7 @@ from typing import Any
 from logseq_matryca_parser.logseq_markdown import detect_tab_size_from_markdown
 
 from ..bounded_page_parse import parse_page_text_bounded
-from ..path_sandbox import (
-    PathTraversalSecurityError,
-    assert_path_within_graph,
-    resolved_graph_root,
-)
+from ..path_sandbox import resolved_graph_root
 from .layout import GraphLayout, PageKind
 from .model import (
     BULLET_LINE,
@@ -42,9 +43,17 @@ from .model import (
     property_key,
     split_reference_list,
 )
+from .reader import (
+    MAX_DOCUMENT_BYTES,
+    NOT_REGULAR,
+    TOO_LARGE,
+    DocumentReadError,
+    StatHint,
+    read_document_bytes,
+    stat_hint,
+)
 from .textnorm import fold_key
 
-MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
 _SYNTHETIC_PARSER_KEYS = frozenset({"heading_level"})
 
 
@@ -212,6 +221,31 @@ class BlockHandle:
     block: BlockRecord
 
 
+@dataclass(frozen=True)
+class UnavailableDocument:
+    """A file that exists in the graph but could not be read on the last refresh.
+
+    Nothing of its content is held: an earlier parse is discarded the moment a
+    re-read fails, so old text is never presented as the current file.
+    """
+
+    rel_path: str
+    kind: PageKind
+    title: str
+    journal_date: date | None
+    reason: str
+
+    def describe(self) -> dict[str, Any]:
+        return {
+            "path": self.rel_path,
+            "kind": self.kind,
+            "title": self.title,
+            "journal_date": self.journal_date.isoformat() if self.journal_date else None,
+            "status": "unavailable",
+            "reason": self.reason,
+        }
+
+
 @dataclass
 class RefreshStats:
     scanned: int = 0
@@ -219,6 +253,10 @@ class RefreshStats:
     removed: int = 0
     skipped_symlinks: int = 0
     skipped_other: int = 0
+    unavailable: int = 0
+    verified: bool = False
+    # Files whose bytes differed although their stat hint had not moved (verify only).
+    changed_without_stat_change: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -247,8 +285,12 @@ class GraphIndex:
         self.layout = GraphLayout.discover(self.root)
         self._config_fp: tuple[int, int] | None = None
         self._docs: dict[str, DocumentRecord] = {}
-        self._fingerprints: dict[str, tuple[int, int]] = {}
+        self._fingerprints: dict[str, StatHint] = {}
+        self._unavailable: dict[str, UnavailableDocument] = {}
         self._generation = 0
+        # Distinguishes this in-process index from any earlier or later one, so a
+        # cursor issued before a restart can be told apart from a current one.
+        self.instance = secrets.token_hex(4)
         self.last_stats = RefreshStats()
         self._names: dict[str, list[str]] = {}
         self._journals: dict[date, str] = {}
@@ -269,7 +311,14 @@ class GraphIndex:
             return None
         return (st.st_mtime_ns, st.st_size)
 
-    def _discover(self, stats: RefreshStats) -> dict[str, tuple[PageKind, Path, os.stat_result]]:
+    def _unavailable_entry(self, rel: str, kind: PageKind, reason: str) -> UnavailableDocument:
+        day = self.layout.journal_date_for_relpath(rel) if kind == "journal" else None
+        title = self.layout.journal_title(day) if day else self.layout.page_title_for_relpath(rel)
+        return UnavailableDocument(rel, kind, title, day, reason)
+
+    def _discover(
+        self, stats: RefreshStats, unavailable: dict[str, UnavailableDocument]
+    ) -> dict[str, tuple[PageKind, Path, os.stat_result]]:
         found: dict[str, tuple[PageKind, Path, os.stat_result]] = {}
         for kind, directory in self.layout.source_dirs():
             base = self.root / directory
@@ -293,17 +342,28 @@ class GraphIndex:
                     if stat_module.S_ISLNK(st.st_mode):
                         stats.skipped_symlinks += 1
                         continue
-                    if not stat_module.S_ISREG(st.st_mode) or st.st_size > MAX_DOCUMENT_BYTES:
-                        stats.skipped_other += 1
-                        continue
                     rel = path.relative_to(self.root).as_posix()
+                    if not stat_module.S_ISREG(st.st_mode):
+                        unavailable[rel] = self._unavailable_entry(rel, kind, NOT_REGULAR)
+                        continue
+                    if st.st_size > MAX_DOCUMENT_BYTES:
+                        # A cheap early answer only; the reader enforces the limit itself.
+                        unavailable[rel] = self._unavailable_entry(rel, kind, TOO_LARGE)
+                        continue
                     found[rel] = (kind, path, st)
         return found
 
-    def refresh(self) -> RefreshStats:
-        """Reconcile the index with the files on disk. Cheap when nothing changed."""
+    def refresh(self, *, verify: bool = False) -> RefreshStats:
+        """Reconcile the index with the files on disk. Cheap when nothing changed.
+
+        A file is re-read when its stat hint moved. With ``verify`` every file is
+        re-read and compared by content, whatever its hint says.
+
+        A file that cannot be read loses its record and is listed in
+        :meth:`unavailable_documents`; it is tried again on the next refresh.
+        """
         with self._lock:
-            stats = RefreshStats()
+            stats = RefreshStats(verified=verify)
             config_fp = self._config_fingerprint()
             # A configuration change invalidates everything derived from the old layout,
             # including the lookup tables, even when the new directories are empty.
@@ -315,27 +375,44 @@ class GraphIndex:
                 self._docs.clear()
                 self._fingerprints.clear()
                 changed = True
-            found = self._discover(stats)
-            stats.scanned = len(found)
+            unavailable: dict[str, UnavailableDocument] = {}
+            found = self._discover(stats, unavailable)
+            stats.scanned = len(found) + len(unavailable)
             for rel in [r for r in self._docs if r not in found]:
                 del self._docs[rel]
-                del self._fingerprints[rel]
+                self._fingerprints.pop(rel, None)
                 stats.removed += 1
                 changed = True
             for rel, (kind, path, st) in found.items():
-                fingerprint = (st.st_mtime_ns, st.st_size)
-                if self._fingerprints.get(rel) == fingerprint:
+                known = self._docs.get(rel)
+                hint_unchanged = known is not None and self._fingerprints.get(rel) == stat_hint(st)
+                if hint_unchanged and not verify:
                     continue
                 try:
-                    safe = assert_path_within_graph(path, self.root)
-                    data = safe.read_bytes()
-                except (OSError, PathTraversalSecurityError):
-                    stats.skipped_other += 1
+                    read = read_document_bytes(path, self.root, max_bytes=MAX_DOCUMENT_BYTES)
+                except DocumentReadError as exc:
+                    unavailable[rel] = self._unavailable_entry(rel, kind, exc.reason)
+                    if known is not None:
+                        del self._docs[rel]
+                        self._fingerprints.pop(rel, None)
+                        changed = True
                     continue
-                self._docs[rel] = build_document(self.layout, rel, kind, data, st.st_mtime_ns)
-                self._fingerprints[rel] = fingerprint
+                if known is not None and hashlib.sha256(read.data).hexdigest() == known.sha256:
+                    # Same bytes (touched, or re-saved unchanged): not a new revision.
+                    self._fingerprints[rel] = read.hint
+                    known.mtime_ns = read.mtime_ns
+                    continue
+                if hint_unchanged:
+                    stats.changed_without_stat_change.append(rel)
+                self._docs[rel] = build_document(self.layout, rel, kind, read.data, read.mtime_ns)
+                self._fingerprints[rel] = read.hint
                 stats.parsed += 1
                 changed = True
+            if unavailable != self._unavailable:
+                self._unavailable = unavailable
+                changed = True
+            stats.unavailable = len(unavailable)
+            stats.skipped_other += len(unavailable)
             if changed:
                 self._generation += 1
                 self._rebuild_lookups()
@@ -343,7 +420,7 @@ class GraphIndex:
             return stats
 
     @contextmanager
-    def exclusive(self) -> Iterator[GraphIndex]:
+    def exclusive(self, *, verify: bool = False) -> Iterator[GraphIndex]:
         """Refresh, then hold the index for one whole request.
 
         Tool calls run on worker threads against one shared index. Without this, a
@@ -351,7 +428,7 @@ class GraphIndex:
         still walking the previous generation.
         """
         with self._lock:
-            self.refresh()
+            self.refresh(verify=verify)
             yield self
 
     # -- lookups ---------------------------------------------------------------
@@ -438,6 +515,33 @@ class GraphIndex:
     def documents(self) -> list[DocumentRecord]:
         return [self._docs[rel] for rel in sorted(self._docs)]
 
+    def unavailable_documents(self) -> list[UnavailableDocument]:
+        """Files that exist but could not be read on the last refresh, by path."""
+        return [self._unavailable[rel] for rel in sorted(self._unavailable)]
+
+    def unavailable(self, rel_path: str) -> UnavailableDocument | None:
+        return self._unavailable.get(rel_path)
+
+    def unavailable_named(self, reference: str) -> list[UnavailableDocument]:
+        """Unavailable files a path, title or journal date could be naming.
+
+        Titles come from file names only, because nothing of the content is held.
+        """
+        text = reference.strip()
+        if text.startswith("[[") and text.endswith("]]"):
+            text = text[2:-2].strip()
+        if not text or not self._unavailable:
+            return []
+        if text in self._unavailable:
+            return [self._unavailable[text]]
+        day = self.layout.parse_date_reference(text)
+        wanted = fold_key(text)
+        return [
+            entry
+            for entry in self.unavailable_documents()
+            if (day is not None and entry.journal_date == day) or fold_key(entry.title) == wanted
+        ]
+
     def document(self, rel_path: str) -> DocumentRecord | None:
         return self._docs.get(rel_path)
 
@@ -520,6 +624,8 @@ class GraphIndex:
             return None, "invalid_block_reference"
         doc = self._docs.get(match.group("path"))
         if doc is None:
+            if match.group("path") in self._unavailable:
+                return None, "document_unavailable"
             return None, "document_not_found"
         line = int(match.group("line"))
         for block in doc.blocks:
@@ -577,10 +683,12 @@ def reset_graph_indexes_for_tests() -> None:
 
 
 __all__ = [
+    "MAX_DOCUMENT_BYTES",
     "BlockHandle",
     "GraphIndex",
     "Resolution",
     "RefreshStats",
+    "UnavailableDocument",
     "build_document",
     "get_graph_index",
     "reset_graph_indexes_for_tests",

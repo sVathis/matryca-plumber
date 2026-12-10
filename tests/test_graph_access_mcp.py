@@ -104,6 +104,7 @@ async def test_new_tools_return_structured_results_over_mcp(graph: Path) -> None
     assert overview["ok"] and overview["contract"] == "matryca.graph.access/v1"
     assert overview["counts"] == {
         "pages": 2, "journals": 4, "journals_without_date": 0, "blocks": 23, "blocks_with_persisted_id": 3,
+        "unavailable_documents": 0,
     }  # fmt: skip
     assert (
         overview["layout"]["journal_title_format"] == "yyyy/MM/dd"
@@ -156,6 +157,32 @@ async def _text(session: ClientSession, name: str, arguments: dict[str, Any]) ->
 
 
 @pytest.mark.integration
+async def test_snapshot_cursors_unavailable_files_and_verify_over_mcp(graph: Path) -> None:
+    app = make_app()
+    everything = {"depth": {"min": 0}}
+    first = await call(app, "query_blocks", filter=everything, limit=2)
+    assert first["ok"] and first["next_cursor"] and first["stopped_by"] == "limit"
+    following = await call(
+        app, "query_blocks", filter=everything, limit=2, cursor=first["next_cursor"]
+    )
+    assert following["ok"] and following["items"][0]["ref"] != first["items"][0]["ref"]
+
+    # Another program adds a journal day between two pages of the same listing.
+    (graph / "journals" / "2031_01_01.md").write_text("- earlier\n", encoding="utf-8")
+    expired = await call(
+        app, "query_blocks", filter=everything, limit=2, cursor=first["next_cursor"]
+    )
+    assert not expired["ok"] and expired["error"]["code"] == "cursor_expired"
+
+    verified = await call(app, "graph_overview", verify=True)
+    assert verified["diagnostics"]["verified"] is True
+    assert verified["diagnostics"]["changed_without_stat_change"] == []
+    assert verified["diagnostics"]["unavailable_documents"] == []
+    assert verified["limits"]["max_response_bytes"] == 262144
+    plain = await call(app, "graph_overview")
+    assert plain["diagnostics"]["verified"] is False
+
+
 async def test_scenario_h_legacy_tools_behave_as_before(tmp_path: Path) -> None:
     graph = build_graph(tmp_path / "graph")
     before = tree_digest(graph)
