@@ -298,6 +298,67 @@ def _find_block(
 # -- identities --------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _IdRefusal:
+    """Why a block id cannot be given to a new block."""
+
+    kind: str  # "in_use", "held_by_unreadable" or "unconfirmed"
+    message: str
+    path: str | None = None
+    reason: str | None = None
+    state: str = "unavailable"  # of the file at ``path``: "unavailable" or "unparseable"
+
+    @property
+    def error_code(self) -> str:
+        """Error code for refusing the id before anything is written."""
+        if self.kind == "in_use":
+            return "invalid_property"
+        return "document_unparseable" if self.state == "unparseable" else "document_unavailable"
+
+    def details(self) -> dict[str, Any]:
+        return {k: v for k, v in (("path", self.path), ("reason", self.reason)) if v}
+
+
+def _id_refusal(index: GraphIndex, candidate: str, chosen: bool) -> _IdRefusal | None:
+    """Why ``candidate`` cannot be given to a new block, or ``None`` if it can.
+
+    This is the one place that decides whether an id is free. It is asked when an
+    id is reserved and again under the graph id lock, right before the write.
+
+    A block in a file that cannot be read still owns its id: giving it to another
+    block would leave two blocks with one id as soon as that file is readable
+    again. And an id ``chosen`` by the caller can only be accepted when the ids of
+    every file can be seen. A file that is unreadable or unparseable right now may
+    hold it, including a file that was readable a moment ago: what the index
+    remembers of an unreadable file is an older revision. An id the server derives
+    is tied to the file and position being written, so it cannot be in another
+    file and does not need that guarantee.
+    """
+    if index.blocks_with_id(candidate):
+        return _IdRefusal("in_use", f"id {candidate} is already used by another block")
+    held = index.unavailable_with_block_id(candidate)
+    if held:
+        return _IdRefusal(
+            "held_by_unreadable",
+            f"id {candidate} belongs to a block in {held[0].rel_path}, "
+            f"which exists but could not be read ({held[0].reason})",
+            held[0].rel_path,
+            held[0].reason,
+        )
+    if chosen:
+        unseen = index.documents_with_unseen_ids()
+        if unseen:
+            path, state, reason = unseen[0]
+            return _IdRefusal(
+                "unconfirmed",
+                f"cannot confirm that id {candidate} is unused while {path} is {state} ({reason})",
+                path,
+                reason,
+                state,
+            )
+    return None
+
+
 @dataclass
 class _Ids:
     """Reserve block ids for one mutation so none is used twice."""
@@ -305,17 +366,27 @@ class _Ids:
     index: GraphIndex
     seed: str
     new: list[str] = field(default_factory=list)
+    # The ids in ``new`` that the caller chose, as opposed to ids derived by mint().
+    chosen: list[str] = field(default_factory=list)
     _minted: int = 0
 
     def claim(self, value: str, where: str) -> str:
+        """Reserve an id the caller chose, if it is certain that no block has it."""
         candidate = value.strip().lower()
         if not UUID_TEXT.match(candidate):
             raise MutationError("invalid_property", f"{where}: id must be a valid UUID")
-        if candidate in self.new or self.index.blocks_with_id(candidate):
+        if candidate in self.new:
             raise MutationError(
                 "invalid_property", f"{where}: id {candidate} is already used by another block"
             )
+        refusal = _id_refusal(self.index, candidate, chosen=True)
+        if refusal is not None:
+            suffix = "" if refusal.kind == "in_use" else "; nothing is written"
+            raise MutationError(
+                refusal.error_code, f"{where}: {refusal.message}{suffix}", **refusal.details()
+            )
         self.new.append(candidate)
+        self.chosen.append(candidate)
         return candidate
 
     def mint(self) -> str:
@@ -324,7 +395,9 @@ class _Ids:
             self._minted += 1
             name = f"matryca.graph.access:{self.seed}:{self._minted}"
             candidate = str(uuid_module.uuid5(uuid_module.NAMESPACE_URL, name))
-            if candidate not in self.new and not self.index.blocks_with_id(candidate):
+            if candidate not in self.new and (
+                _id_refusal(self.index, candidate, chosen=False) is None
+            ):
                 self.new.append(candidate)
                 return candidate
 
@@ -485,6 +558,8 @@ class _Change:
     extra: dict[str, Any]
     new_ids: list[str]
     expected_shape: Shape | None
+    # The ids in ``new_ids`` that the caller chose; see ``_id_refusal``.
+    chosen_ids: list[str] = field(default_factory=list)
 
 
 def _commit(index: GraphIndex, change: _Change, dry_run: bool) -> dict[str, Any]:
@@ -547,10 +622,25 @@ def _commit(index: GraphIndex, change: _Change, dry_run: bool) -> dict[str, Any]
             locks.enter_context(page_rmw_lock(path))
             index.refresh()
             for new_id in change.new_ids:
-                if index.blocks_with_id(new_id):
+                # The whole decision is taken again under the lock, on the index as
+                # just refreshed: a file may have gained the id, or a file whose ids
+                # cannot be seen may have appeared, since the id was reserved.
+                refusal = _id_refusal(index, new_id, chosen=new_id in change.chosen_ids)
+                if refusal is None:
+                    continue
+                if refusal.kind == "unconfirmed":
                     return error(
-                        "id_conflict", f"id {new_id} now belongs to another block", path=rel_path
+                        refusal.error_code,
+                        f"{refusal.message}; nothing was written",
+                        id=new_id,
+                        **refusal.details(),
                     )
+                return error(
+                    "id_conflict",
+                    f"{refusal.message}; nothing was written",
+                    path=rel_path,
+                    id=new_id,
+                )
             if loaded is None:
                 _create_exclusive(index, path, after)
             else:
@@ -760,6 +850,15 @@ def create_page(
                     "invalid_parameter", "that title is a journal date; use journal_date"
                 )
             resolution = index.resolve(cleaned)
+            if resolution.blocked and resolution.tier in _CREATING_TIERS:
+                held = resolution.unavailable[0]
+                raise MutationError(
+                    "document_unavailable",
+                    f"{held.rel_path} holds that name but could not be read ({held.reason}); "
+                    "nothing is created",
+                    path=held.rel_path,
+                    reason=held.reason,
+                )
             taken = resolution.candidates if resolution.tier in _CREATING_TIERS else ()
             existing = taken[0] if taken else None
             rel = index.layout.page_relpath_for_title(cleaned)
@@ -787,7 +886,7 @@ def create_page(
             expected = None
         data = ("\n".join(lines) + "\n").encode("utf-8")
         extra = {"persisted_ids": list(ids.new)}
-        change = _Change("create_page", rel, kind, None, data, extra, ids.new, expected)
+        change = _Change("create_page", rel, kind, None, data, extra, ids.new, expected, ids.chosen)
         return _commit(index, change, dry_run)
 
     return _run(work)
@@ -810,7 +909,23 @@ def append_blocks(
                 "invalid_parameter", "target must be a block ref or a page/journal ref"
             )
         _require_revision(target, "the target block", expected_sha256)
-        handle, _code = index.resolve_block(target)
+        handle, code = index.resolve_block(target)
+        if handle is None and code in ("document_unavailable", "block_id_ambiguous"):
+            # The target is a block reference that cannot be settled: its file is
+            # unreadable, or the id occurs more than once. It must not be read as
+            # the name of a page instead, which could be a different document.
+            holders = (
+                index.unavailable_with_block_id(parse_block_ref(target)[1])
+                if code == "document_unavailable"
+                else []
+            )
+            details = {"path": holders[0].rel_path, "reason": holders[0].reason} if holders else {}
+            raise MutationError(
+                code,
+                f"{target!r} is a block reference that cannot be resolved ({code}); "
+                "nothing is written",
+                **details,
+            )
         if handle is not None:
             loaded, parent = _find_block(index, target, expected_sha256, expected_block_sha256)
             if not parent.bulleted:
@@ -828,6 +943,18 @@ def append_blocks(
             extra: dict[str, Any] = {"parent": parent.persisted_id or parent.locator}
         else:
             resolution = index.resolve(target)
+            if resolution.blocked:
+                # A file that holds this name exists but could not be read. It is not
+                # a missing journal, and no other page is written in its place, even
+                # one that has the name as an alias.
+                held = resolution.unavailable[0]
+                raise MutationError(
+                    "document_unavailable",
+                    f"{held.rel_path} exists but could not be read ({held.reason}); "
+                    "nothing is written",
+                    path=held.rel_path,
+                    reason=held.reason,
+                )
             if resolution.ambiguous:
                 raise MutationError(
                     "target_ambiguous",
@@ -857,7 +984,15 @@ def append_blocks(
                     "new_block_lines": {"start": 1, "end": len(outline.lines)},
                 }
                 new_journal = _Change(
-                    "append_blocks", rel, "journal", None, data, created, ids.new, outline.shape(0)
+                    "append_blocks",
+                    rel,
+                    "journal",
+                    None,
+                    data,
+                    created,
+                    ids.new,
+                    outline.shape(0),
+                    ids.chosen,
                 )
                 return _commit(index, new_journal, dry_run)
             loaded = _load(index, doc.rel_path)
@@ -883,7 +1018,15 @@ def append_blocks(
             }
         )
         change = _Change(
-            "append_blocks", loaded.rel_path, loaded.kind, loaded, after, extra, ids.new, expected
+            "append_blocks",
+            loaded.rel_path,
+            loaded.kind,
+            loaded,
+            after,
+            extra,
+            ids.new,
+            expected,
+            ids.chosen,
         )
         return _commit(index, change, dry_run)
 
@@ -994,7 +1137,15 @@ def update_block(
             "block_sha256_before": doc.block_sha256(block),
         }
         change = _Change(
-            "update_block", loaded.rel_path, loaded.kind, loaded, after, extra, ids.new, expected
+            "update_block",
+            loaded.rel_path,
+            loaded.kind,
+            loaded,
+            after,
+            extra,
+            ids.new,
+            expected,
+            ids.chosen,
         )
         return _commit(index, change, dry_run)
 

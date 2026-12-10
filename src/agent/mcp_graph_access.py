@@ -57,6 +57,10 @@ _EXPECTED_BLOCK = (
     "is reported as conflict_modified. An extra precondition only: it never replaces "
     "expected_sha256 for a locator, because blocks with the same text share this hash."
 )
+_CURSOR = (
+    "next_cursor from the previous call, passed back with the same arguments. A cursor is valid "
+    "only while the graph is unchanged: cursor_expired means start again without a cursor."
+)
 _EXPECTED = (
     "document.sha256 of the file as you last read it. Required when a block is addressed by a "
     "locator, in any written form. If the file has changed since, nothing is written "
@@ -64,7 +68,9 @@ _EXPECTED = (
 )
 
 
-async def _call(fn: Callable[[GraphIndex], dict[str, Any]]) -> dict[str, Any]:
+async def _call(
+    fn: Callable[[GraphIndex], dict[str, Any]], *, verify: bool = False
+) -> dict[str, Any]:
     raw = graph_path_from_env()
     if not raw:
         return service.error("graph_not_configured", "LOGSEQ_GRAPH_PATH is not set")
@@ -72,7 +78,7 @@ async def _call(fn: Callable[[GraphIndex], dict[str, Any]]) -> dict[str, Any]:
     def run() -> dict[str, Any]:
         root = validate_logseq_graph_path(raw)
         index = get_graph_index(root, refresh=False)
-        with index.exclusive():
+        with index.exclusive(verify=verify):
             return fn(index)
 
     return await asyncio.to_thread(run)
@@ -86,16 +92,25 @@ def register_graph_access_tools(mcp: FastMCP) -> None:
         return mcp.tool()(guard_mcp_tool(fn))
 
     @tool
-    async def graph_overview() -> dict[str, Any]:
+    async def graph_overview(
+        verify: Annotated[
+            bool,
+            Field(
+                description="Re-read every file and compare it by content instead of trusting "
+                "file size and timestamps. Slower; use before work that must not miss a change."
+            ),
+        ] = False,
+    ) -> dict[str, Any]:
         """Describe the graph: directories, journal date formats, counts, health, limits.
 
         Call this first. It reports the configured pages and journals directories, how
         journal dates map to titles and file names, how many pages, journals and blocks
-        exist, which property names are in use, files that could not be parsed, duplicate
-        id:: values, whether the server is read-only, and every filter query_blocks accepts.
-        It returns no note content.
+        exist, which property names are in use, files that could not be parsed, files that
+        exist but could not be read (diagnostics.unavailable_documents, with a reason),
+        duplicate id:: values, whether the server is read-only, and every filter
+        query_blocks accepts. It returns no note content.
         """
-        return await _call(service.graph_overview)
+        return await _call(service.graph_overview, verify=verify)
 
     @tool
     async def list_pages(
@@ -120,17 +135,15 @@ def register_graph_access_tools(mcp: FastMCP) -> None:
         ] = False,
         descending: Annotated[bool, Field(description="Newest journal first.")] = False,
         limit: Annotated[int, Field(description="Entries per call, 1-500.")] = 50,
-        cursor: Annotated[
-            str | None, Field(description="next_cursor from the previous call.")
-        ] = None,
+        cursor: Annotated[str | None, Field(description=_CURSOR)] = None,
     ) -> dict[str, Any]:
         """List pages and journals with identity, status and size; no content.
 
         Pages sort by title; journals sort by journal date. A date range selects journals by
         the date in their file name (not by date:: properties; use query_blocks for those).
         Each entry has path, kind, title, journal_date, aliases, status ('ok', 'empty',
-        'parse_error', or 'missing' when include_missing_dates is set), block_count, sha256
-        and page_properties.
+        'parse_error', 'unavailable' when the file exists but could not be read, or 'missing'
+        when include_missing_dates is set), block_count, sha256 and page_properties.
         """
         return await _call(
             lambda index: service.list_pages(
@@ -166,17 +179,18 @@ def register_graph_access_tools(mcp: FastMCP) -> None:
         max_chars: Annotated[
             int, Field(description="Budget of Markdown characters for this call (200-60000).")
         ] = 20000,
-        cursor: Annotated[
-            str | None, Field(description="next_cursor from the previous call.")
-        ] = None,
+        cursor: Annotated[str | None, Field(description=_CURSOR)] = None,
     ) -> dict[str, Any]:
         """Read one or more pages or journals, or all journals in a date range.
 
         Give either refs or a date range. Journals come back in chronological order. A ref
         that names no file is returned with status 'missing' (a journal that does not exist),
-        which is distinct from status 'empty' (the file exists but has no content). Markdown
-        is verbatim with markdown_lines {start, end}; when the budget runs out the last item
-        has truncated=true and next_cursor continues exactly where it stopped.
+        which is distinct from 'empty' (the file exists but has no content) and from
+        'unavailable' (the file exists but could not be read; no content is returned).
+        Markdown is verbatim with markdown_lines {start, end}; when a budget runs out the
+        last item has truncated=true and next_cursor continues exactly where it stopped. A
+        line longer than a whole page comes in pieces described by markdown_partial. Outlines
+        are paged by top-level block.
         """
         return await _call(
             lambda index: service.read_pages(
@@ -253,9 +267,7 @@ def register_graph_access_tools(mcp: FastMCP) -> None:
             str, Field(description="Property read as a block's explicit date in results.")
         ] = "date",
         limit: Annotated[int, Field(description="Results per call, 1-500.")] = 50,
-        cursor: Annotated[
-            str | None, Field(description="next_cursor from the previous call.")
-        ] = None,
+        cursor: Annotated[str | None, Field(description=_CURSOR)] = None,
         max_chars: Annotated[
             int,
             Field(description="Budget of verbatim Markdown characters for this call (200-60000)."),
@@ -302,17 +314,19 @@ def register_graph_access_tools(mcp: FastMCP) -> None:
                 description="For a block target: 'block' (its own links) or 'subtree' (also its descendants')."
             ),
         ] = "block",
-        limit: Annotated[int, Field(description="Incoming entries per call, 1-500.")] = 50,
-        cursor: Annotated[
-            str | None, Field(description="next_cursor from the previous call.")
-        ] = None,
+        limit: Annotated[
+            int, Field(description="Entries per list per call (five lists are paged), 1-500.")
+        ] = 50,
+        cursor: Annotated[str | None, Field(description=_CURSOR)] = None,
     ) -> dict[str, Any]:
         """Show what links to a page, journal or block, and what it links to.
 
         Incoming links come from both pages and journals and resolve through aliases and
         journal-date links such as [[2026/12/04]]. Outgoing results list linked pages
         (resolved or unresolved), referenced blocks with their text, and attachments under
-        assets/ with whether each file exists.
+        assets/ with whether each file exists. Each list has a total (incoming_total,
+        incoming_page_level_total, outgoing_totals); follow next_cursor until it is null to
+        have every entry.
         """
         return await _call(
             lambda index: service.get_references(index, ref, direction, scope, limit, cursor)

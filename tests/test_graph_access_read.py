@@ -208,7 +208,11 @@ def test_list_journals_is_chronological_and_marks_missing_and_empty(graph: Path)
         ("2031-01-10", "ok"), ("2031-01-11", "missing"), ("2031-01-12", "ok"),
     ]  # fmt: skip
     newest = service.list_pages(index, kind="journal", descending=True, limit=1)
-    assert newest["items"][0]["journal_date"] == "2031-02-05" and newest["next_cursor"] == "1"
+    assert newest["items"][0]["journal_date"] == "2031-02-05" and newest["stopped_by"] == "limit"
+    following = service.list_pages(
+        index, kind="journal", descending=True, limit=1, cursor=newest["next_cursor"]
+    )
+    assert following["items"][0]["journal_date"] == "2031-02-03"
 
 
 def test_read_pages_distinguishes_missing_from_empty_and_accepts_any_date_form(graph: Path) -> None:

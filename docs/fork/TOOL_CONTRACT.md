@@ -89,9 +89,116 @@ block's own text. Documents carry a `sha256` of the file bytes. Markdown in
 `file_modified` on documents is a file timestamp and is never used as a date.
 
 **Pagination.** `limit` (1–500, default 50) and an opaque `cursor`; responses
-carry `next_cursor` (`null` at the end) and `total`. `max_chars` (200–60000,
-default 20000) bounds verbatim Markdown per call. `graph_generation` changes
-when any file changed between calls.
+carry `next_cursor` (`null` at the end), `total` and `stopped_by`, which says
+why a page ended before the end: `limit`, `max_chars` or `response_bytes`.
+`max_chars` (200–60000, default 20000) bounds verbatim Markdown per call.
+
+**A cursor belongs to one snapshot and one call.** It is bound to the server's
+index instance, the `graph_generation` it was issued at, the tool, and the
+arguments that decide which entries exist and in what order (filter, sort,
+direction, target, and so on; not `limit` or `max_chars`). It is refused, not
+adjusted, in three cases:
+
+| Error | When | What to do |
+|---|---|---|
+| `cursor_expired` | A file's content changed, a file appeared, disappeared or became unreadable, or the server restarted | Repeat the call without a cursor and read again from the first page |
+| `cursor_mismatch` | The cursor is passed with other arguments or to another tool | Pass it back only with the arguments of the call that returned it |
+| `invalid_cursor` | The text is not a cursor from this server | Use `next_cursor` unchanged |
+
+`graph_generation` moves only when content changes. A file that is touched or
+re-saved with the same bytes keeps its revision and does not expire cursors.
+There is no way to continue an old listing across a change: offsets into a
+different set of entries would skip or repeat some of them.
+
+**Response size.** No result is larger than `limits.max_response_bytes`
+(262144), measured as compact UTF-8 JSON. Nothing is left out silently; one of
+these always says what happened:
+
+- the rest is on the next page (`next_cursor`, `stopped_by: "response_bytes"`);
+- a list was cut: `<name>_truncated: true` with `<name>_total` (`children`,
+  `following_siblings`, `ancestors`, `from`, `matches`, `similar`,
+  `unparsed_documents`, `unavailable_documents`). Context lists hold at most
+  `limits.max_include_items` (200) entries;
+- one entry was too large on its own and was cut down: it lists the cut
+  fields in `truncated_fields`, with `markdown_truncated`,
+  `subtree_truncated`, `references_truncated`, or per property
+  `value_truncated` and `value_chars`. Its `lines` are still exact, so the
+  full text can be read with `read_pages`;
+- what identifies an entry is never dropped. A block keeps `ref`, `id`,
+  `lines` and its document's path; a document keeps `path`, `status` and
+  `sha256`; a reference keeps its page `name`, block `uuid` or attachment
+  `path`, its `status` or `exists`, and the first place it was found
+  (`from`). An identifying string longer than 512 characters is shortened
+  and reported with `<field>_truncated`, `<field>_chars` and
+  `<field>_sha256` (the SHA-256 of the whole string), so it can still be
+  matched against the original;
+- as a last resort the call fails with `response_too_large`.
+
+**Unreadable files.** A file that exists but cannot be read as one stable,
+regular file of at most `limits.max_document_bytes` (8 MiB) has status
+`unavailable` and a `reason`: `too_large`, `not_a_regular_file`,
+`outside_graph`, `symlink_in_path`, `read_failed` or `changed_during_read`.
+None of its content
+is returned, including content from an earlier successful read. It is listed
+in `graph_overview` (`diagnostics.unavailable_documents`), in `list_pages` and
+`read_pages` (as an item with `status: "unavailable"`), and in
+`unavailable_documents` of `query_blocks` and `get_references` results, whose
+answers do not cover it. Tools that need its content fail with
+`document_unavailable`. It is tried again on every call.
+
+An unreadable file keeps its names. It takes part in name resolution under
+the title and date its file name gives it and, if it was read earlier in the
+same server process, under the title, aliases and block ids it had then. A
+reference that such a file matches at the deciding tier resolves to nothing:
+reads report `unavailable`, and `query_blocks` (`page` filter),
+`get_references`, `get_block`, `create_page`, `append_blocks`, `update_block`
+and `move_block` fail with `document_unavailable`. A page that cannot be read
+is therefore never replaced by another page that has its name as an alias,
+and a block id last seen in it is never taken to mean a duplicate elsewhere.
+Links to it count as links to no readable page until it can be read again.
+What is remembered is used only to refuse; it is never returned, and it is
+never taken as the file's current state. Aliases and block ids of a file that
+has not been readable since the server started, or that it gained in a
+revision that could not be read, are not known, so references by those names
+cannot be protected this way.
+
+Block ids follow the same rule in the write tools. Whether an id is free is
+decided in one place, when the id is reserved and again under the graph id
+lock immediately before the write:
+
+- An id that belongs to a block in an unreadable file is in use. A write that
+  would give it to another block is refused (`document_unavailable` in the
+  preview; `id_conflict` if the file became unreadable after the preview),
+  and the server never derives it for a new block.
+- An id chosen by the caller (`id` in `properties` or `set_properties`) is
+  accepted only while the ids of every file can be seen. If any file is
+  unreadable (`document_unavailable`) or cannot be parsed
+  (`document_unparseable`), the write is refused, because that file may hold
+  the id. This includes a file that was read earlier: what is remembered of
+  an unreadable file is an older revision, so it can show that an id is
+  taken but never that it is free. The check is repeated under the lock, so
+  a file that arrives between preview and write is caught as well.
+- Ids the server derives itself (`persist_id`, new blocks without an `id`)
+  are tied to the file and position being written. They cannot be in another
+  file and are still allowed in those situations.
+- `append_blocks` with a block reference whose file is unreadable, or whose
+  id occurs more than once, fails with `document_unavailable` or
+  `block_id_ambiguous`. The reference is not then tried as a page name.
+
+**Revisions.** A document's revision is the `sha256` of the bytes that were
+read. File metadata (device, inode, size, mtime, ctime) is used only to decide
+which files to read again, and the metadata kept for a file is that of the
+open file the bytes came from, so it cannot describe a later revision. A read
+is accepted only if size, mtime, device, inode and (on POSIX) ctime were the
+same before and after it. `logseq/config.edn` is treated the same way.
+`graph_overview(verify=true)` reads every file again, the configuration
+included, and compares by content, for filesystems or sync tools whose
+metadata cannot be relied on.
+
+Where the platform allows it (Linux, macOS), a file is opened one path
+component at a time below the graph root without following a symbolic link at
+any step, so a directory replaced by a link while the server runs cannot
+redirect a read outside the graph.
 
 **Text matching.** `normalized` (default) ignores accents and case and treats
 `ς` as `σ`, so `διατροφη` finds `Διατροφή` and `ΔΙΑΤΡΟΦΗ`. `casefold` ignores
@@ -104,15 +211,20 @@ forms are different words.
 
 ## Read tools
 
-### `graph_overview()`
+### `graph_overview(verify)`
 
-No parameters. Returns `layout` (directories, journal title and file-name
+Returns `layout` (directories, journal title and file-name
 formats, config warnings), `read_only`, `cross_process_locking` (whether a
 file lock taken here really excludes other processes), `counts`, `journal_date_range`,
 `block_property_keys` and `page_property_keys` (name → occurrences),
-`diagnostics` (`unparsed_documents`, `duplicate_persisted_ids`,
-`unresolved_block_references`, `skipped_symlinks`), `supported_filters` and
-`limits`. Returns no note content.
+`diagnostics` (`unparsed_documents`, `unavailable_documents`,
+`duplicate_persisted_ids`, `unresolved_block_references`, `skipped_symlinks`,
+`verified`), `supported_filters` and `limits`. Returns no note content.
+
+`verify: true` re-reads every file instead of trusting file metadata, sets
+`diagnostics.verified`, and lists under
+`diagnostics.changed_without_stat_change` the files whose content had changed
+although their metadata had not.
 
 ### `list_pages(kind, date_from, date_to, name_contains, include_missing_dates, descending, limit, cursor)`
 
@@ -121,9 +233,10 @@ Enumerates pages (by title) and journals (by journal date). `kind` is `all`,
 `path`, `kind`, `title`, `journal_date`, `aliases`, `status`, `block_count`,
 `line_count`, `sha256`, `file_modified`, `page_properties`.
 
-`status` is `ok`, `empty` (file exists, no content), `parse_error`, or
-`missing` (no file for that day; only with `include_missing_dates`, which
-needs both dates and at most 400 days).
+`status` is `ok`, `empty` (file exists, no content), `parse_error`,
+`unavailable` (the file exists but could not be read; the item has `reason`
+and no hash, counts or properties), or `missing` (no file for that day; only
+with `include_missing_dates`, which needs both dates and at most 400 days).
 
 ### `read_pages(refs | date_from/date_to, content, max_depth, max_chars, cursor)`
 
@@ -132,12 +245,23 @@ Give either `refs` or a date range (journals, chronological). `content`:
 - `markdown` (default): `markdown` verbatim plus `markdown_lines {start, end}`
   and `truncated`.
 - `outline`: nested blocks at summary detail, optionally cut at `max_depth`.
+  Paged by top-level block: `truncated: true` and `next_cursor` continue with
+  the next one, and `outline_from_line` says where a later page starts. A
+  top-level block too large for a whole page is returned with
+  `children_truncated` and `children_total` at each place where descendants
+  were left out.
 - `none`: metadata only.
 
 A ref that names no file returns `{"requested", "status": "missing"}` and, for
-a date, the `path` and `title` the journal would have. When the budget runs
-out the last item has `truncated: true` and `next_cursor` resumes at the next
-line, so concatenating pages reproduces the file.
+a date, the `path` and `title` the journal would have. A file that exists but
+could not be read returns `status: "unavailable"` with its `reason`.
+
+When a budget runs out the last item has `truncated: true` and `next_cursor`
+resumes at the next line. To rebuild a file, join the `markdown` of successive
+pages with a newline. The one exception is a line longer than a whole page,
+which comes in pieces: `markdown_partial.last_line_to_char` means the last
+line of this page is incomplete, and the next page (which reports
+`markdown_partial.first_line_from_char`) continues it with no newline between.
 
 ### `get_block(ref, include, max_chars, date_property)`
 
@@ -148,7 +272,8 @@ Returns `block` at full detail (with `markdown`). `include` adds `ancestors`,
 cannot nest blocks under it.
 
 Errors: `block_not_found`, `block_id_ambiguous` (the UUID occurs more than
-once), `invalid_block_reference`, `document_not_found`.
+once), `invalid_block_reference`, `document_not_found`,
+`document_unavailable`.
 
 ### `query_blocks(filter, sort, descending, detail, include, date_property, limit, cursor, max_chars)`
 
@@ -187,15 +312,24 @@ Date bounds are ISO dates and inclusive. `sort` is `source` (pages by title,
 then journals by date, then line) or `effective_date`. `detail` is `locator`,
 `summary` (default) or `full`.
 
+`max_chars` holds for the first result too: a block whose own text is longer
+than the budget is returned cut at a line boundary, with
+`markdown_truncated` and its exact `lines`.
+
 Errors: `unknown_filter`, `invalid_filter`, `invalid_date`, `page_not_found`,
 `filter_too_deep` (8 levels), `filter_too_large` (64 nodes), `invalid_limit`,
-`invalid_cursor`, `invalid_parameter`. Error details repeat `supported_filters`.
+`invalid_cursor`, `cursor_expired`, `cursor_mismatch`, `invalid_parameter`,
+`document_unavailable` (a `page` filter names a file that could not be read).
+Error details repeat `supported_filters`.
+
+Results also carry `unparsed_documents` and `unavailable_documents`: files
+whose blocks could not be searched, so a result never claims to cover them.
 
 ### `get_references(ref, direction, scope, limit, cursor)`
 
 `ref` is a page, journal or block. `direction`: `incoming`, `outgoing`, `both`.
 
-- `incoming` (paginated): blocks that link to the target, each with `via`
+- `incoming`: blocks that link to the target, each with `via`
   (`page_link` or `block_reference`) and, for pages, `same_document`.
   `incoming_page_level` lists documents that link from page-level properties.
   A block without a persisted id has no incoming references (`incoming_note`).
@@ -204,6 +338,13 @@ Errors: `unknown_filter`, `invalid_filter`, `invalid_date`, `page_not_found`,
   full detail) and `attachments` (`path`, `exists`, `from`). For a block,
   `scope: "subtree"` includes its descendants' links.
 
+All five lists are paged together: each returns at most `limit` entries per
+call and reports its total (`incoming_total`, `incoming_page_level_total`,
+`outgoing_totals {pages, blocks, attachments}`). `next_cursor` stays set until
+every list has been returned in full; a list that is already complete comes
+back empty on later pages. Collect each list across pages before treating it
+as the whole set.
+
 An `alias::` entry is the page's own name, not an outgoing link.
 
 ### `resolve_reference(reference)`
@@ -211,9 +352,11 @@ An `alias::` entry is the page's own name, not an outgoing link.
 Returns `matches` (blocks, pages, journals; `matched_via` is the deciding
 tier: `path`, `title`, `title_casefold`, `alias`, `normalized` or
 `journal_date`), `ambiguous` (the deciding tier matched several documents),
-`similar` (accent-insensitive lookalikes that were *not* chosen), `journal`
-(`journal_date`, `title`, `path`, `exists`) when the text is a date, and
-`safe_to_create_page`.
+`similar` (accent-insensitive lookalikes that were *not* chosen),
+`unavailable` (files of that name that exist but could not be read), `journal`
+(`journal_date`, `title`, `path`, `exists`, `readable`) when the text is a
+date, and `safe_to_create_page`, which is false when an unreadable file holds
+the name.
 
 ## Mutation tools
 
@@ -294,7 +437,9 @@ Error codes: `graph_read_only`, `conflict_modified`, `revision_required`,
 `result_validation_failed`, `id_conflict`, `id_lock_unavailable`,
 `already_exists`,
 `target_not_found`, `target_ambiguous`, `journal_missing`, `block_not_found`,
-`block_id_ambiguous`, `document_not_found`, `document_unparseable`,
+`block_id_ambiguous`, `document_not_found`, `document_unavailable` (the target
+file exists but could not be read; it is never treated as missing),
+`document_unparseable`,
 `path_forbidden`, `unbulleted_block_has_no_children`, `unsupported_move`,
 `cross_document_move_not_supported`, `invalid_block`, `invalid_property`,
 `invalid_parameter`, `invalid_date`.
@@ -372,6 +517,18 @@ Change a block that has no persisted id, pinning the revision it was read at
 - A file whose blocks already carry two `id::` lines, or an `id::` that is not
   a UUID, cannot be modified through these tools until that is repaired.
 - A property spread over several lines is reported from its first line.
+- Where the filesystem reports a creation time as ctime (Windows), a file
+  rewritten in place with the same size and its old mtime restored is not
+  noticed by an ordinary call. `graph_overview(verify=true)` finds it.
+- A cursor cannot outlive a change to the graph. On a graph that is being
+  edited continuously, a long listing may have to be restarted; a larger
+  `limit` shortens it.
+- The response limit covers the read tools. Mutation previews and results
+  (which contain a diff of the edited file) are not bounded by it.
+- Symbolic links are not followed and are only counted (`skipped_symlinks`).
+- On Windows there is no descriptor-relative open, so only the last path
+  component is protected against a link swapped in during a read; the
+  containment check before and after the read still applies.
 - Macros such as `{{embed}}` or `{{query}}` are returned as text, not expanded.
 - Org-mode files and Logseq DB graphs are not supported.
 - These tools have no CLI subcommands yet; the existing `matryca` CLI is
