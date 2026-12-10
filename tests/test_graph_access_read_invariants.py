@@ -1139,7 +1139,9 @@ def test_an_id_held_by_an_unreadable_file_cannot_be_given_to_another_block(
     assert not (graph / "pages" / "Fresh.md").exists()
 
     # The check under the commit lock knows about unreadable files too.
-    assert mutations._id_holder(index, HELD).unavailable.rel_path == "pages/Holder.md"  # type: ignore[union-attr]
+    refusal = mutations._id_refusal(index, HELD, chosen=False)
+    assert refusal is not None and refusal.kind == "held_by_unreadable"
+    assert refusal.path == "pages/Holder.md"
     change = mutations._Change(
         "append_blocks",
         "pages/Late.md",
@@ -1182,7 +1184,7 @@ def test_a_chosen_id_is_refused_while_a_never_read_file_could_hold_it(
     )
     unreadable(monkeypatch, "Hidden.md")
     index = get_graph_index(graph)  # Hidden.md has never been read by this index
-    assert [u.rel_path for u in index.unavailable_with_unknown_content()] == ["pages/Hidden.md"]
+    assert index.documents_with_unseen_ids() == [("pages/Hidden.md", "unavailable", "read_failed")]
     for dry_run in (True, False):
         refused = mutations.append_blocks(
             index, "Other", [{"text": "new", "properties": {"id": HELD}}], dry_run=dry_run
@@ -1235,3 +1237,100 @@ def test_append_does_not_read_an_unresolvable_block_reference_as_a_page_name(
         ambiguous = mutations.append_blocks(index, HELD, [{"text": "child"}], dry_run=dry_run)
         assert error_code(ambiguous) == "block_id_ambiguous"
     assert {path: path.read_bytes() for path in before} == before
+
+
+CHOSEN = "88888888-8888-4888-8888-888888888888"
+
+
+def choose_id(index: GraphIndex, dry_run: bool) -> dict[str, Any]:
+    return mutations.append_blocks(
+        index, "Other", [{"text": "new", "properties": {"id": CHOSEN}}], dry_run=dry_run
+    )
+
+
+def test_a_file_that_appears_unreadable_before_the_commit_stops_a_chosen_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    graph = small_graph(tmp_path / "graph", {"pages/Other.md": "- other block\n"})
+    index = get_graph_index(graph)
+    other = graph / "pages" / "Other.md"
+    before = other.read_bytes()
+    assert choose_id(index, dry_run=True)["ok"]  # nothing stands in the way yet
+
+    # Between the reservation of the id and the commit, a sync client delivers a file
+    # nobody has read, which holds the same id and cannot be read at that moment.
+    unreadable(monkeypatch, "Arrived.md")
+    real_commit = mutations._commit
+    reserved: list[list[str]] = []
+
+    def commit_after_sync(index: GraphIndex, change: Any, dry_run: bool) -> dict[str, Any]:
+        reserved.append(list(change.chosen_ids))
+        (graph / "pages" / "Arrived.md").write_text(
+            f"- arrived\n  id:: {CHOSEN}\n", encoding="utf-8"
+        )
+        return real_commit(index, change, dry_run)
+
+    monkeypatch.setattr(mutations, "_commit", commit_after_sync)
+    refused = choose_id(index, dry_run=False)
+    assert reserved == [[CHOSEN]]  # the id was reserved before the file appeared
+    assert error_code(refused) == "document_unavailable"
+    assert refused["error"]["details"]["path"] == "pages/Arrived.md"
+    assert other.read_bytes() == before
+
+    # The same sequence with an id the server derives goes through: that id is tied to
+    # the file being written and cannot be in the file that arrived.
+    derived = mutations.update_block(
+        index,
+        "pages/Other.md#L1",
+        persist_id=True,
+        expected_sha256=index.document("pages/Other.md").sha256,  # type: ignore[union-attr]
+        dry_run=False,
+    )
+    assert derived["ok"] and derived["applied"] is True
+    assert reserved[-1] == []
+
+
+def test_a_changed_file_that_became_unreadable_may_hold_ids_nobody_saw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    graph = small_graph(
+        tmp_path / "graph",
+        {"pages/Known.md": "- known block\n", "pages/Other.md": "- other block\n"},
+    )
+    index = get_graph_index(graph)  # Known.md is read, and has no ids
+    unreadable(monkeypatch, "Known.md")
+    (graph / "pages" / "Known.md").write_text(f"- known block\n  id:: {CHOSEN}\n", encoding="utf-8")
+    index.refresh()
+    # What is remembered of Known.md is its earlier revision, without this id.
+    assert index.unavailable_with_block_id(CHOSEN) == []
+    assert index.documents_with_unseen_ids() == [("pages/Known.md", "unavailable", "read_failed")]
+    before = (graph / "pages" / "Other.md").read_bytes()
+    for dry_run in (True, False):
+        refused = choose_id(index, dry_run=dry_run)
+        assert error_code(refused) == "document_unavailable"
+        assert refused["error"]["details"]["path"] == "pages/Known.md"
+    assert (graph / "pages" / "Other.md").read_bytes() == before
+
+    monkeypatch.undo()
+    index.refresh()
+    assert error_code(choose_id(index, dry_run=True)) == "invalid_property"  # now simply in use
+
+
+def test_a_chosen_id_is_refused_while_a_file_cannot_be_parsed(tmp_path: Path) -> None:
+    graph = small_graph(tmp_path / "graph", {"pages/Other.md": "- other block\n"})
+    (graph / "pages" / "Broken.md").write_bytes(b"- \xff\xfe\n  id:: " + CHOSEN.encode() + b"\n")
+    index = get_graph_index(graph)
+    assert index.documents_with_unseen_ids() == [("pages/Broken.md", "unparseable", "invalid_utf8")]
+    before = (graph / "pages" / "Other.md").read_bytes()
+    for dry_run in (True, False):
+        refused = choose_id(index, dry_run=dry_run)
+        assert error_code(refused) == "document_unparseable"
+        assert refused["error"]["details"]["path"] == "pages/Broken.md"
+    assert (graph / "pages" / "Other.md").read_bytes() == before
+    # Ordinary writes and derived ids are not affected.
+    assert mutations.append_blocks(index, "Other", [{"text": "plain"}], dry_run=True)["ok"]
+    (graph / "pages" / "Broken.md").unlink()
+    index.refresh()
+    applied = choose_id(index, dry_run=False)
+    assert applied["ok"] and applied["applied"] is True
+    assert len(index.blocks_with_id(CHOSEN)) == 1

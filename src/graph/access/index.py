@@ -238,13 +238,13 @@ class UnavailableDocument:
     # title, aliases and block ids of the last successful read in this process.
     # They are used for one thing only, to refuse a request that names this file
     # instead of letting it fall through to some other page. They are never returned.
+    # What is remembered describes an earlier revision at best. The file is
+    # unreadable now precisely because it could not be read again, so its current
+    # names and ids are never known: the remembered ones can show that a name or
+    # id is taken, and can never show that one is free.
     names: tuple[str, ...] = ()
     aliases: tuple[str, ...] = ()
     block_ids: frozenset[str] = frozenset()
-    # False when the file has not been readable since this index was built: its
-    # aliases and block ids are then simply not known, which is different from
-    # known to be none.
-    content_known: bool = False
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -367,28 +367,16 @@ class GraphIndex:
             names.append(day.isoformat())
         aliases: tuple[str, ...] = ()
         block_ids: frozenset[str] = frozenset()
-        content_known = False
         previous = self._unavailable.get(rel)
         if known is not None:
             names.append(known.title)
             aliases = known.aliases
             block_ids = frozenset(b.persisted_id for b in known.blocks if b.persisted_id)
-            # A file that was read but could not be parsed has ids nobody saw.
-            content_known = known.parse_error is None
         elif previous is not None:
             names += previous.names
             aliases, block_ids = previous.aliases, previous.block_ids
-            content_known = previous.content_known
         return UnavailableDocument(
-            rel,
-            kind,
-            title,
-            day,
-            reason,
-            tuple(dict.fromkeys(names)),
-            aliases,
-            block_ids,
-            content_known,
+            rel, kind, title, day, reason, tuple(dict.fromkeys(names)), aliases, block_ids
         )
 
     def _discover(
@@ -632,12 +620,20 @@ class GraphIndex:
         """Unreadable files in which a block with this id was last seen."""
         return [self._unavailable[rel] for rel in self._blocked_ids.get(uuid.strip().lower(), [])]
 
-    def unavailable_with_unknown_content(self) -> list[UnavailableDocument]:
-        """Unreadable files whose block ids are not known at all.
+    def documents_with_unseen_ids(self) -> list[tuple[str, str, str]]:
+        """Files whose current block ids this index cannot see.
 
-        While there is one, nobody can say that a given id is unused in the graph.
+        Each entry is ``(path, state, reason)`` with ``state`` ``"unavailable"`` (the
+        file could not be read) or ``"unparseable"`` (it was read but not parsed).
+        An unreadable file is always listed, whether or not it was read earlier:
+        what is remembered of it belongs to an older revision. While this list is
+        not empty, nobody can say that a given id is unused in the graph.
         """
-        return [entry for entry in self.unavailable_documents() if not entry.content_known]
+        unseen = [(u.rel_path, "unavailable", u.reason) for u in self.unavailable_documents()]
+        unseen += [
+            (d.rel_path, "unparseable", d.parse_error) for d in self.documents() if d.parse_error
+        ]
+        return unseen
 
     def unavailable_named(self, reference: str) -> list[UnavailableDocument]:
         """Unreadable files that hold the name ``reference`` resolves to."""
