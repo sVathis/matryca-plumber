@@ -14,6 +14,7 @@ Three groups, all on temporary synthetic graphs:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 from datetime import date
@@ -750,3 +751,338 @@ def test_overview_reports_the_limits_it_enforces(graph: Path) -> None:
     assert limits["max_response_bytes"] == service.MAX_RESPONSE_BYTES
     assert limits["max_include_items"] == service.MAX_INCLUDE_ITEMS
     assert limits["max_document_bytes"] == index_module.MAX_DOCUMENT_BYTES
+
+
+# -- review of the fix branch: identity, resolution, reference entries, outline bytes --
+
+
+@pytest.mark.skipif(not reader.CTIME_IS_CHANGE_TIME, reason="needs a change time (POSIX ctime)")
+def test_rewrite_between_the_read_and_the_path_check_is_never_cached(
+    graph: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    index = get_graph_index(graph)
+    path = graph / DAY
+    original = path.read_bytes()
+    replacement = b"- gamma one\n- gamma two\n"
+    assert len(replacement) == len(original)
+    path.write_bytes(b"- alpha 111\n- alpha 222\n")  # make the index read the file again
+    real_fstat = os.fstat
+    calls = {"fstat": 0}
+
+    def fstat_then_another_writer(descriptor: int) -> os.stat_result:
+        info = real_fstat(descriptor)
+        calls["fstat"] += 1
+        if calls["fstat"] == 2:
+            # The read of the first attempt is complete. Before the reader looks at the
+            # path again, another program rewrites the file in place with the same
+            # length and puts the old mtime back.
+            before = os.lstat(path)
+            time.sleep(0.05)
+            with path.open("r+b") as handle:
+                handle.write(replacement)
+            os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        return info
+
+    monkeypatch.setattr(reader.os, "fstat", fstat_then_another_writer)
+    result = read_document_bytes(path, graph)
+    # The first attempt is discarded; what is returned is the file as it now is, under
+    # a hint that describes exactly those bytes.
+    assert result.data == replacement and calls["fstat"] == 4
+    assert result.hint == stat_hint(os.lstat(path))
+
+    calls["fstat"] = 0
+    path.write_bytes(b"- alpha 333\n- alpha 444\n")
+    index.refresh()
+    assert headings(service.query_blocks(index, {"page": "2031-01-10"})) == [
+        "gamma one",
+        "gamma two",
+    ]
+    index.refresh()
+    assert headings(service.query_blocks(index, {"page": "2031-01-10"})) == [
+        "gamma one",
+        "gamma two",
+    ]
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="needs symbolic links")
+def test_a_directory_swapped_for_a_link_does_not_redirect_a_read(tmp_path: Path) -> None:
+    graph = small_graph(tmp_path / "graph", {"pages/deep/Inside.md": "- inside\n"})
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "Inside.md").write_text("- secret outside the graph\n", encoding="utf-8")
+    index = get_graph_index(graph)
+    assert headings(service.query_blocks(index, {"text": "inside"})) == ["inside"]
+    path = graph / "pages" / "deep" / "Inside.md"
+    (graph / "pages" / "deep").rename(graph / "pages" / "deep.moved")
+    os.symlink(outside, graph / "pages" / "deep")
+    # A path that now runs through a link is refused by the reader itself.
+    with pytest.raises(DocumentReadError) as refused:
+        read_document_bytes(path, graph)
+    assert refused.value.reason in {reader.SYMLINK_IN_PATH, reader.OUTSIDE_GRAPH}
+    index.refresh()
+    assert headings(service.query_blocks(index, {"text": "secret"})) == []
+
+
+def unreadable(monkeypatch: pytest.MonkeyPatch, *names: str) -> None:
+    """Make reads of the named files fail, as a sync client holding them would."""
+    original = index_module.read_document_bytes
+
+    def failing(path: Path, root: Path, **kwargs: Any) -> Any:
+        if path.name in names:
+            raise DocumentReadError(reader.READ_FAILED)
+        return original(path, root, **kwargs)
+
+    monkeypatch.setattr(index_module, "read_document_bytes", failing)
+
+
+ALIAS_FILES = {
+    "pages/Alpha.md": "- alpha body\n",
+    "pages/Beta.md": "alias:: Alpha\n\n- beta body\n",
+    "journals/2031_05_01.md": "- a note about [[Alpha]]\n",
+}
+
+
+@pytest.mark.parametrize("read_before", [True, False])
+def test_an_unreadable_page_is_not_answered_by_another_pages_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_before: bool
+) -> None:
+    graph = small_graph(tmp_path / "graph", ALIAS_FILES)
+    if read_before:
+        index = get_graph_index(graph)
+        assert index.resolve("Alpha").doc.rel_path == "pages/Alpha.md"  # type: ignore[union-attr]
+        (graph / "pages" / "Alpha.md").write_text("- alpha changed\n", encoding="utf-8")
+    unreadable(monkeypatch, "Alpha.md")
+    index = get_graph_index(graph)
+    beta_before = (graph / "pages" / "Beta.md").read_bytes()
+
+    resolution = index.resolve("Alpha")
+    assert resolution.doc is None and resolution.tier == "title"
+    assert [u.rel_path for u in resolution.unavailable] == ["pages/Alpha.md"]
+    assert index.resolve("Beta").doc.rel_path == "pages/Beta.md"  # type: ignore[union-attr]
+
+    (item,) = service.read_pages(index, refs=["Alpha"])["items"]
+    assert item["status"] == "unavailable" and item["path"] == "pages/Alpha.md"
+    assert "markdown" not in item
+    assert error_code(service.get_references(index, "Alpha")) == "document_unavailable"
+    assert error_code(service.query_blocks(index, {"page": "Alpha"})) == "document_unavailable"
+    resolved = service.resolve_reference(index, "Alpha")
+    assert resolved["matches"] == [] and resolved["safe_to_create_page"] is False
+    assert [u["path"] for u in resolved["unavailable"]] == ["pages/Alpha.md"]
+    # The link in the journal still means the page called Alpha, not the page with that alias.
+    assert service.get_references(index, "Beta", direction="incoming")["incoming_total"] == 0
+
+    for dry_run in (True, False):
+        refused = mutations.append_blocks(
+            index, "Alpha", [{"text": "must not land"}], dry_run=dry_run
+        )
+        assert error_code(refused) == "document_unavailable"
+        assert refused["error"]["details"]["path"] == "pages/Alpha.md"
+    assert error_code(mutations.create_page(index, title="Alpha", dry_run=False)) in {
+        "document_unavailable",
+        "already_exists",
+    }
+    assert (graph / "pages" / "Beta.md").read_bytes() == beta_before
+    # Writing to the alias holder under its own name still works.
+    assert mutations.append_blocks(index, "Beta", [{"text": "fine"}], dry_run=True)["ok"]
+
+
+def test_names_and_ids_last_seen_in_an_unreadable_file_stay_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shared = "44444444-4444-4444-8444-444444444444"
+    graph = small_graph(
+        tmp_path / "graph",
+        {
+            "pages/Gamma.md": f"alias:: Delta\n\n- gamma block\n  id:: {shared}\n",
+            "pages/Délta.md": "- accented lookalike\n",
+            "pages/Copy.md": f"- copied block\n  id:: {shared}\n",
+        },
+    )
+    index = get_graph_index(graph)
+    assert index.resolve("Delta").doc.rel_path == "pages/Gamma.md"  # type: ignore[union-attr]
+    assert index.resolve_block(shared) == (None, "block_id_ambiguous")
+    unreadable(monkeypatch, "Gamma.md")
+    (graph / "pages" / "Gamma.md").write_text("- rewritten\n", encoding="utf-8")
+    index.refresh()
+
+    # 'Delta' was Gamma's alias. The accent-insensitive lookalike must not take its place.
+    resolution = index.resolve("Delta")
+    assert resolution.doc is None and resolution.tier == "alias"
+    assert [u.rel_path for u in resolution.unavailable] == ["pages/Gamma.md"]
+    assert error_code(mutations.append_blocks(index, "Delta", [{"text": "x"}], dry_run=False)) == (
+        "document_unavailable"
+    )
+    # The id had two holders. With one unreadable it must not quietly mean the other.
+    assert index.resolve_block(shared) == (None, "document_unavailable")
+    assert error_code(service.get_block(index, shared)) == "document_unavailable"
+    refused = mutations.update_block(index, shared, text="overwritten", dry_run=False)
+    assert error_code(refused) == "document_unavailable"
+    assert (graph / "pages" / "Copy.md").read_text(encoding="utf-8").startswith("- copied block\n")
+    resolved = service.resolve_reference(index, shared)
+    assert resolved["matches"] == [] and resolved["unavailable"][0]["path"] == "pages/Gamma.md"
+    # Still refused on later calls, while the file stays unreadable.
+    index.refresh()
+    assert index.resolve("Delta").doc is None
+    assert index.resolve_block(shared) == (None, "document_unavailable")
+    # Nothing remembered about the file is ever returned.
+    described = index.unavailable("pages/Gamma.md").describe()  # type: ignore[union-attr]
+    assert set(described) == {"path", "kind", "title", "journal_date", "status", "reason"}
+
+
+def test_oversized_reference_entries_keep_their_identity_and_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    long_name = "Long " + "n" * 9000
+    long_asset = "assets/" + "a" * 9000 + ".pdf"
+    cited = "55555555-5555-4555-8555-555555555555"
+    files = {
+        "pages/Source.md": (
+            f"- first [[Short One]]\n- second [[{long_name}]]\n- third [[Short Two]]\n"
+            f"- fourth ![x](../{long_asset})\n- fifth (({cited}))\n"
+        ),
+        "pages/Cited.md": f"- cited block {'c' * 9000}\n  id:: {cited}\n",
+    }
+    graph = small_graph(tmp_path / "graph", files)
+    monkeypatch.setattr(service, "MAX_RESPONSE_BYTES", 6000)
+    index = get_graph_index(graph)
+    pages: list[dict[str, Any]] = []
+    blocks: list[dict[str, Any]] = []
+    attachments: list[dict[str, Any]] = []
+    cursor = None
+    while True:
+        page = service.get_references(index, "Source", direction="outgoing", cursor=cursor)
+        assert page["ok"], page
+        assert_within_ceiling(page)
+        pages += page["outgoing"]["pages"]
+        blocks += page["outgoing"]["blocks"]
+        attachments += page["outgoing"]["attachments"]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert page["outgoing_totals"] == {"pages": 3, "blocks": 1, "attachments": 1}
+    assert [p["name"] for p in pages][0::2] == ["Short One", "Short Two"]
+
+    long_page = pages[1]
+    assert long_name.startswith(long_page["name"]) and long_page["name_truncated"] is True
+    assert long_page["name_chars"] == len(long_name)
+    assert long_page["name_sha256"] == hashlib.sha256(long_name.encode()).hexdigest()
+    assert long_page["from"] == ["pages/Source.md#L2"] and "resolved" in long_page
+
+    (asset,) = attachments
+    assert long_asset.startswith(asset["path"]) and asset["path_chars"] == len(long_asset)
+    assert asset["path_sha256"] == hashlib.sha256(long_asset.encode()).hexdigest()
+    assert asset["exists"] is False and asset["from"] == ["pages/Source.md#L4"]
+
+    (block,) = blocks
+    assert (
+        block["uuid"] == cited
+        and block["status"] == "ok"
+        and block["from"] == ["pages/Source.md#L5"]
+    )
+    assert block["resolved"]["ref"] == cited
+    assert block["resolved"]["document"]["path"] == "pages/Cited.md"
+    assert block["resolved"]["lines"] == {"start": 1, "end": 2, "subtree_end": 2}
+
+
+def test_a_requested_reference_too_long_for_a_page_is_still_named(
+    graph: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(service, "MAX_RESPONSE_BYTES", 6000)
+    index = get_graph_index(graph)
+    wanted = "No such page " + "z" * 20_000
+    result = service.read_pages(index, refs=[wanted])
+    assert_within_ceiling(result)
+    (item,) = result["items"]
+    assert item["status"] == "missing" and wanted.startswith(item["requested"])
+    assert item["requested_chars"] == len(wanted) and item["requested_truncated"] is True
+
+
+def test_outline_of_many_small_blocks_pages_under_the_real_ceiling(tmp_path: Path) -> None:
+    # Small nodes make the bytes of the nesting itself a large share of the result.
+    roots = 900
+    text = "".join(f"- r{n}\n\t- a\n\t- b\n\t\t- c\n" for n in range(roots))
+    graph = small_graph(tmp_path / "graph", {"pages/Dense.md": text})
+    index = get_graph_index(graph)
+    seen: list[str] = []
+    nodes = 0
+    cursor = None
+    calls = 0
+
+    def count(node: dict[str, Any]) -> int:
+        return 1 + sum(count(child) for child in node.get("children", []))
+
+    while True:
+        page = service.read_pages(index, refs=["Dense"], content="outline", cursor=cursor)
+        assert page["ok"], page.get("error")
+        assert_within_ceiling(page)
+        calls += 1
+        (item,) = page["items"]
+        assert item["outline"], "a page must make progress"
+        seen += [node["heading"] for node in item["outline"]]
+        nodes += sum(count(node) for node in item["outline"])
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert calls > 3
+    assert seen == [f"r{n}" for n in range(roots)] and nodes == 4 * roots
+
+
+def test_many_small_files_page_under_the_ceiling_in_every_content_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days = [f"2031_{month:02d}_{day:02d}" for month in (6, 7, 8, 9) for day in range(1, 29)]
+    graph = small_graph(tmp_path / "graph", {f"journals/{d}.md": f"- {d}\n" for d in days})
+    monkeypatch.setattr(service, "MAX_RESPONSE_BYTES", 20_000)
+    index = get_graph_index(graph)
+    for content in ("markdown", "outline", "none"):
+        paths: list[str] = []
+        cursor = None
+        while True:
+            page = service.read_pages(
+                index, date_from="2031-06-01", date_to="2031-09-30", content=content, cursor=cursor
+            )
+            assert page["ok"], (content, page.get("error"))
+            assert_within_ceiling(page)
+            assert page["items"]
+            paths += [item["path"] for item in page["items"]]
+            cursor = page["next_cursor"]
+            if cursor is None:
+                break
+        assert paths == [f"journals/{d}.md" for d in days], content
+
+
+def test_the_first_result_of_a_query_respects_max_chars(tmp_path: Path) -> None:
+    body = "- long block\n" + "".join(f"  line {n} {'x' * 60}\n" for n in range(200)) + "- next\n"
+    graph = small_graph(tmp_path / "graph", {"pages/Text.md": body})
+    index = get_graph_index(graph)
+    result = service.query_blocks(index, {"page": "Text"}, detail="full", max_chars=500)
+    first = result["items"][0]
+    assert first["markdown_truncated"] is True and "markdown" in first["truncated_fields"]
+    assert body.startswith(first["markdown"]) and first["markdown"].endswith("x" * 60)
+    assert first["lines"] == {"start": 1, "end": 201, "subtree_end": 201}
+    assert sum(len(item["markdown"]) for item in result["items"]) <= 500
+    # Without a budget problem the same block comes back whole and unmarked.
+    whole = service.query_blocks(index, {"page": "Text"}, detail="full", max_chars=60_000)
+    assert "markdown_truncated" not in whole["items"][0]
+    assert whole["items"][0]["markdown"] == body.split("- next")[0].rstrip("\n")
+
+
+def test_a_config_change_that_keeps_size_and_mtime_is_found_by_verify(tmp_path: Path) -> None:
+    files = {
+        "journals/2031_01_10.md": "- in journals\n",
+        "diary/2031_01_10.md": "- in the diary\n",
+    }
+    graph = small_graph(tmp_path / "graph", files)
+    config = graph / "logseq" / "config.edn"
+    config.write_text('{:journals-directory "journals"}\n', encoding="utf-8")
+    index = get_graph_index(graph)
+    assert headings(service.query_blocks(index, {"source": "journals"})) == ["in journals"]
+    before = os.lstat(config)
+    replacement = '{:journals-directory "diary"}   \n'
+    assert len(replacement) == before.st_size
+    with config.open("r+b") as handle:
+        handle.write(replacement.encode())
+    os.utime(config, ns=(before.st_atime_ns, before.st_mtime_ns))
+    index.refresh(verify=True)
+    assert index.layout.describe()["journals_directory"] == "diary"
+    assert headings(service.query_blocks(index, {"source": "journals"})) == ["in the diary"]

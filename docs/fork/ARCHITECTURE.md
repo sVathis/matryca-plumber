@@ -58,12 +58,21 @@ which the parser's own discovery hard-codes.
 The stat hint decides only what to read again. A document's revision is the
 SHA-256 of the bytes read, and `refresh(verify=True)` re-reads everything for
 filesystems whose metadata cannot be trusted. Every read goes through
-`reader.read_document_bytes`: the file is opened without following a link, its
-type and size are checked on the descriptor, at most the limit plus one byte is
-read, and the bytes are kept only if the file was the same before and after the
-read and the name still leads to it inside the graph. A file that fails any of
+`reader.read_document_bytes`: the file is opened by walking down from the graph
+root one component at a time, without following a link at any step; its type
+and size are checked on the descriptor; at most the limit plus one byte is
+read; and the bytes are kept only if size, mtime, device, inode and ctime were
+the same before and after the read and the name still leads to that file. The
+hint that is cached is the descriptor's own stat. A file that fails any of
 this loses its record at once and is reported as unavailable; an earlier parse
 is never served in its place.
+
+**An unreadable file still owns its names.** `GraphIndex.resolve` consults
+unreadable files at every tier (path, title, alias, normalized, journal date),
+under the names their file names give them and the names, aliases and block
+ids of their last successful read. A match there decides the tier and yields
+no document, so neither a read nor a write can fall through to a different
+page. The remembered identity is used only to refuse.
 
 **Cursors name a snapshot.** A cursor carries the index instance, the
 generation and a digest of the call's arguments. The generation moves only

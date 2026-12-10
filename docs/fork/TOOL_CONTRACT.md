@@ -124,12 +124,21 @@ these always says what happened:
   `subtree_truncated`, `references_truncated`, or per property
   `value_truncated` and `value_chars`. Its `lines` are still exact, so the
   full text can be read with `read_pages`;
+- what identifies an entry is never dropped. A block keeps `ref`, `id`,
+  `lines` and its document's path; a document keeps `path`, `status` and
+  `sha256`; a reference keeps its page `name`, block `uuid` or attachment
+  `path`, its `status` or `exists`, and the first place it was found
+  (`from`). An identifying string longer than 512 characters is shortened
+  and reported with `<field>_truncated`, `<field>_chars` and
+  `<field>_sha256` (the SHA-256 of the whole string), so it can still be
+  matched against the original;
 - as a last resort the call fails with `response_too_large`.
 
 **Unreadable files.** A file that exists but cannot be read as one stable,
 regular file of at most `limits.max_document_bytes` (8 MiB) has status
 `unavailable` and a `reason`: `too_large`, `not_a_regular_file`,
-`outside_graph`, `read_failed` or `changed_during_read`. None of its content
+`outside_graph`, `symlink_in_path`, `read_failed` or `changed_during_read`.
+None of its content
 is returned, including content from an earlier successful read. It is listed
 in `graph_overview` (`diagnostics.unavailable_documents`), in `list_pages` and
 `read_pages` (as an item with `status: "unavailable"`), and in
@@ -137,11 +146,34 @@ in `graph_overview` (`diagnostics.unavailable_documents`), in `list_pages` and
 answers do not cover it. Tools that need its content fail with
 `document_unavailable`. It is tried again on every call.
 
+An unreadable file keeps its names. It takes part in name resolution under
+the title and date its file name gives it and, if it was read earlier in the
+same server process, under the title, aliases and block ids it had then. A
+reference that such a file matches at the deciding tier resolves to nothing:
+reads report `unavailable`, and `query_blocks` (`page` filter),
+`get_references`, `get_block`, `create_page`, `append_blocks`, `update_block`
+and `move_block` fail with `document_unavailable`. A page that cannot be read
+is therefore never replaced by another page that has its name as an alias,
+and a block id last seen in it is never taken to mean a duplicate elsewhere.
+Links to it count as links to no readable page until it can be read again.
+What is remembered is used only to refuse; it is never returned. Aliases and
+block ids of a file that has not been readable since the server started are
+not known, so they cannot be protected this way.
+
 **Revisions.** A document's revision is the `sha256` of the bytes that were
 read. File metadata (device, inode, size, mtime, ctime) is used only to decide
-which files to read again. `graph_overview(verify=true)` reads every file
-again and compares by content, for filesystems or sync tools whose metadata
-cannot be relied on.
+which files to read again, and the metadata kept for a file is that of the
+open file the bytes came from, so it cannot describe a later revision. A read
+is accepted only if size, mtime, device, inode and (on POSIX) ctime were the
+same before and after it. `logseq/config.edn` is treated the same way.
+`graph_overview(verify=true)` reads every file again, the configuration
+included, and compares by content, for filesystems or sync tools whose
+metadata cannot be relied on.
+
+Where the platform allows it (Linux, macOS), a file is opened one path
+component at a time below the graph root without following a symbolic link at
+any step, so a directory replaced by a link while the server runs cannot
+redirect a read outside the graph.
 
 **Text matching.** `normalized` (default) ignores accents and case and treats
 `ς` as `σ`, so `διατροφη` finds `Διατροφή` and `ΔΙΑΤΡΟΦΗ`. `casefold` ignores
@@ -255,9 +287,14 @@ Date bounds are ISO dates and inclusive. `sort` is `source` (pages by title,
 then journals by date, then line) or `effective_date`. `detail` is `locator`,
 `summary` (default) or `full`.
 
+`max_chars` holds for the first result too: a block whose own text is longer
+than the budget is returned cut at a line boundary, with
+`markdown_truncated` and its exact `lines`.
+
 Errors: `unknown_filter`, `invalid_filter`, `invalid_date`, `page_not_found`,
 `filter_too_deep` (8 levels), `filter_too_large` (64 nodes), `invalid_limit`,
-`invalid_cursor`, `cursor_expired`, `cursor_mismatch`, `invalid_parameter`.
+`invalid_cursor`, `cursor_expired`, `cursor_mismatch`, `invalid_parameter`,
+`document_unavailable` (a `page` filter names a file that could not be read).
 Error details repeat `supported_filters`.
 
 Results also carry `unparsed_documents` and `unavailable_documents`: files
@@ -464,6 +501,9 @@ Change a block that has no persisted id, pinning the revision it was read at
 - The response limit covers the read tools. Mutation previews and results
   (which contain a diff of the edited file) are not bounded by it.
 - Symbolic links are not followed and are only counted (`skipped_symlinks`).
+- On Windows there is no descriptor-relative open, so only the last path
+  component is protected against a link swapped in during a read; the
+  containment check before and after the read still applies.
 - Macros such as `{{embed}}` or `{{query}}` are returned as text, not expanded.
 - Org-mode files and Logseq DB graphs are not supported.
 - These tools have no CLI subcommands yet; the existing `matryca` CLI is

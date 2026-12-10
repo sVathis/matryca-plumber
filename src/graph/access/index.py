@@ -234,6 +234,13 @@ class UnavailableDocument:
     title: str
     journal_date: date | None
     reason: str
+    # Names this file answers to: always the ones its file name gives, plus the
+    # title, aliases and block ids of the last successful read in this process.
+    # They are used for one thing only, to refuse a request that names this file
+    # instead of letting it fall through to some other page. They are never returned.
+    names: tuple[str, ...] = ()
+    aliases: tuple[str, ...] = ()
+    block_ids: frozenset[str] = frozenset()
 
     def describe(self) -> dict[str, Any]:
         return {
@@ -266,10 +273,18 @@ class Resolution:
     doc: DocumentRecord | None
     candidates: tuple[DocumentRecord, ...]
     tier: str | None
+    # Files that match at the deciding tier but could not be read. When there is
+    # one, ``doc`` is always ``None``: the name belongs, or may belong, to a file
+    # whose content is unknown, so no other document is chosen in its place.
+    unavailable: tuple[UnavailableDocument, ...] = ()
 
     @property
     def ambiguous(self) -> bool:
-        return len(self.candidates) > 1
+        return len(self.candidates) + len(self.unavailable) > 1
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.unavailable)
 
 
 class GraphIndex:
@@ -283,7 +298,7 @@ class GraphIndex:
         self.root = resolved_graph_root(graph_root)
         self._lock = threading.RLock()
         self.layout = GraphLayout.discover(self.root)
-        self._config_fp: tuple[int, int] | None = None
+        self._config_fp: tuple[StatHint, str] | None = None
         self._docs: dict[str, DocumentRecord] = {}
         self._fingerprints: dict[str, StatHint] = {}
         self._unavailable: dict[str, UnavailableDocument] = {}
@@ -301,20 +316,64 @@ class GraphIndex:
         self._attachments: dict[str, list[tuple[str, int]]] = {}
         self._doc_links: dict[str, list[str]] = {}
         self._doc_attachments: dict[str, list[str]] = {}
+        self._blocked_exact: dict[str, list[str]] = {}
+        self._blocked_casefold: dict[str, list[str]] = {}
+        self._blocked_alias: dict[str, list[str]] = {}
+        self._blocked_names: dict[str, list[str]] = {}
+        self._blocked_ids: dict[str, list[str]] = {}
 
     # -- discovery and refresh -------------------------------------------------
 
-    def _config_fingerprint(self) -> tuple[int, int] | None:
+    def _config_fingerprint(
+        self, known: tuple[StatHint, str] | None, verify: bool
+    ) -> tuple[StatHint, str] | None:
+        """Stat hint and content hash of ``logseq/config.edn``, or ``None`` without one.
+
+        As for documents, the hint only decides whether to read again; a change is
+        a change of content. With ``verify`` the file is read whatever the hint says.
+        """
+        path = self.root / "logseq" / "config.edn"
         try:
-            st = os.stat(self.root / "logseq" / "config.edn")
+            hint = stat_hint(os.stat(path))
         except OSError:
             return None
-        return (st.st_mtime_ns, st.st_size)
+        if known is not None and known[0] == hint and not verify:
+            return known
+        try:
+            read = read_document_bytes(path, self.root, max_bytes=MAX_DOCUMENT_BYTES)
+        except DocumentReadError:
+            # Unreadable now: keep the layout in use and look again on the next call.
+            return known
+        return (read.hint, hashlib.sha256(read.data).hexdigest())
 
-    def _unavailable_entry(self, rel: str, kind: PageKind, reason: str) -> UnavailableDocument:
+    def _unavailable_entry(
+        self, rel: str, kind: PageKind, reason: str, known: DocumentRecord | None = None
+    ) -> UnavailableDocument:
+        """Describe an unreadable file, remembering what it was last known to be called.
+
+        ``known`` is the record that is being dropped. Without one, what an entry
+        of the previous refresh remembered is carried over, so a file that stays
+        unreadable keeps blocking the names and block ids it had when it was read.
+        """
         day = self.layout.journal_date_for_relpath(rel) if kind == "journal" else None
-        title = self.layout.journal_title(day) if day else self.layout.page_title_for_relpath(rel)
-        return UnavailableDocument(rel, kind, title, day, reason)
+        file_title = self.layout.page_title_for_relpath(rel)
+        title = self.layout.journal_title(day) if day else file_title
+        names = [title, file_title]
+        if day is not None:
+            names.append(day.isoformat())
+        aliases: tuple[str, ...] = ()
+        block_ids: frozenset[str] = frozenset()
+        previous = self._unavailable.get(rel)
+        if known is not None:
+            names.append(known.title)
+            aliases = known.aliases
+            block_ids = frozenset(b.persisted_id for b in known.blocks if b.persisted_id)
+        elif previous is not None:
+            names += previous.names
+            aliases, block_ids = previous.aliases, previous.block_ids
+        return UnavailableDocument(
+            rel, kind, title, day, reason, tuple(dict.fromkeys(names)), aliases, block_ids
+        )
 
     def _discover(
         self, stats: RefreshStats, unavailable: dict[str, UnavailableDocument]
@@ -364,21 +423,32 @@ class GraphIndex:
         """
         with self._lock:
             stats = RefreshStats(verified=verify)
-            config_fp = self._config_fingerprint()
+            config_fp = self._config_fingerprint(self._config_fp, verify)
             # A configuration change invalidates everything derived from the old layout,
             # including the lookup tables, even when the new directories are empty.
             changed = not self._refreshed_once
             self._refreshed_once = True
-            if config_fp != self._config_fp:
+            config_changed = (config_fp[1] if config_fp else None) != (
+                self._config_fp[1] if self._config_fp else None
+            )
+            self._config_fp = config_fp
+            if config_changed:
                 self.layout = GraphLayout.discover(self.root)
-                self._config_fp = config_fp
                 self._docs.clear()
                 self._fingerprints.clear()
+                # Names remembered under the old layout no longer mean the same files.
+                self._unavailable = {}
                 changed = True
             unavailable: dict[str, UnavailableDocument] = {}
             found = self._discover(stats, unavailable)
             stats.scanned = len(found) + len(unavailable)
             for rel in [r for r in self._docs if r not in found]:
+                if rel in unavailable:
+                    # Still there but no longer readable: keep what it was called.
+                    entry = unavailable[rel]
+                    unavailable[rel] = self._unavailable_entry(
+                        rel, entry.kind, entry.reason, self._docs[rel]
+                    )
                 del self._docs[rel]
                 self._fingerprints.pop(rel, None)
                 stats.removed += 1
@@ -391,7 +461,7 @@ class GraphIndex:
                 try:
                     read = read_document_bytes(path, self.root, max_bytes=MAX_DOCUMENT_BYTES)
                 except DocumentReadError as exc:
-                    unavailable[rel] = self._unavailable_entry(rel, kind, exc.reason)
+                    unavailable[rel] = self._unavailable_entry(rel, kind, exc.reason, known)
                     if known is not None:
                         del self._docs[rel]
                         self._fingerprints.pop(rel, None)
@@ -464,6 +534,26 @@ class GraphIndex:
         self._names, self._journals, self._ids = names, journals, ids
         self._exact_titles, self._casefold_titles, self._alias_names = exact, casefolded, aliases
 
+        blocked_exact: dict[str, list[str]] = {}
+        blocked_casefold: dict[str, list[str]] = {}
+        blocked_alias: dict[str, list[str]] = {}
+        blocked_names: dict[str, list[str]] = {}
+        blocked_ids: dict[str, list[str]] = {}
+        for rel in sorted(self._unavailable):
+            entry = self._unavailable[rel]
+            for title in entry.names:
+                add(blocked_exact, " ".join(title.split()), rel)
+                add(blocked_casefold, " ".join(title.split()).casefold(), rel)
+                add(blocked_names, fold_key(title), rel)
+            for alias in entry.aliases:
+                add(blocked_alias, " ".join(alias.split()).casefold(), rel)
+                add(blocked_names, fold_key(alias), rel)
+            for uuid in entry.block_ids:
+                add(blocked_ids, uuid, rel)
+        self._blocked_exact, self._blocked_casefold = blocked_exact, blocked_casefold
+        self._blocked_alias, self._blocked_names = blocked_alias, blocked_names
+        self._blocked_ids = blocked_ids
+
         page_links: dict[str, list[tuple[str, int]]] = {}
         unresolved: dict[str, list[tuple[str, int]]] = {}
         block_links: dict[str, list[tuple[str, int]]] = {}
@@ -522,25 +612,13 @@ class GraphIndex:
     def unavailable(self, rel_path: str) -> UnavailableDocument | None:
         return self._unavailable.get(rel_path)
 
-    def unavailable_named(self, reference: str) -> list[UnavailableDocument]:
-        """Unavailable files a path, title or journal date could be naming.
+    def unavailable_with_block_id(self, uuid: str) -> list[UnavailableDocument]:
+        """Unreadable files in which a block with this id was last seen."""
+        return [self._unavailable[rel] for rel in self._blocked_ids.get(uuid.strip().lower(), [])]
 
-        Titles come from file names only, because nothing of the content is held.
-        """
-        text = reference.strip()
-        if text.startswith("[[") and text.endswith("]]"):
-            text = text[2:-2].strip()
-        if not text or not self._unavailable:
-            return []
-        if text in self._unavailable:
-            return [self._unavailable[text]]
-        day = self.layout.parse_date_reference(text)
-        wanted = fold_key(text)
-        return [
-            entry
-            for entry in self.unavailable_documents()
-            if (day is not None and entry.journal_date == day) or fold_key(entry.title) == wanted
-        ]
+    def unavailable_named(self, reference: str) -> list[UnavailableDocument]:
+        """Unreadable files that hold the name ``reference`` resolves to."""
+        return list(self.resolve(reference).unavailable)
 
     def document(self, rel_path: str) -> DocumentRecord | None:
         return self._docs.get(rel_path)
@@ -563,33 +641,65 @@ class GraphIndex:
         The first tier with any match decides. If that tier matches several
         documents the result is ambiguous and no document is chosen; identity is
         never settled by picking the first of several.
+
+        Unreadable files take part in every tier, under the names their file name
+        gives them and the names they had when last read. A tier that an unreadable
+        file matches is still the deciding tier, and then no document is returned:
+        a request for a page that cannot be read right now is not answered by a
+        different page that merely has that name as an alias.
         """
         text = reference.strip()
         if text.startswith("[[") and text.endswith("]]"):
             text = text[2:-2].strip()
         if not text:
             return Resolution(None, (), None)
-        if text.endswith(".md") and text in self._docs:
-            return Resolution(self._docs[text], (self._docs[text],), "path")
+        if text.endswith(".md"):
+            if text in self._docs:
+                return Resolution(self._docs[text], (self._docs[text],), "path")
+            if text in self._unavailable:
+                return Resolution(None, (), "path", (self._unavailable[text],))
         spaced = " ".join(text.split())
         tiers = (
-            ("title", self._exact_titles.get(spaced)),
-            ("title_casefold", self._casefold_titles.get(spaced.casefold())),
-            ("alias", self._alias_names.get(spaced.casefold())),
-            ("normalized", self._names.get(fold_key(text))),
+            ("title", self._exact_titles.get(spaced), self._blocked_exact.get(spaced)),
+            (
+                "title_casefold",
+                self._casefold_titles.get(spaced.casefold()),
+                self._blocked_casefold.get(spaced.casefold()),
+            ),
+            (
+                "alias",
+                self._alias_names.get(spaced.casefold()),
+                self._blocked_alias.get(spaced.casefold()),
+            ),
+            (
+                "normalized",
+                self._names.get(fold_key(text)),
+                self._blocked_names.get(fold_key(text)),
+            ),
         )
-        for tier, rels in tiers:
-            if rels:
-                docs = tuple(self._docs[rel] for rel in rels)
-                return Resolution(docs[0] if len(docs) == 1 else None, docs, tier)
+        for tier, rels, blocked in tiers:
+            if rels or blocked:
+                docs = tuple(self._docs[rel] for rel in rels or ())
+                unreadable = tuple(self._unavailable[rel] for rel in blocked or ())
+                chosen = docs[0] if len(docs) == 1 and not unreadable else None
+                return Resolution(chosen, docs, tier, unreadable)
         day = self.layout.parse_date_reference(text)
-        journal = self.journal(day) if day is not None else None
-        if journal is not None:
-            return Resolution(journal, (journal,), "journal_date")
+        if day is not None:
+            journal = self.journal(day)
+            unreadable = tuple(
+                entry for entry in self.unavailable_documents() if entry.journal_date == day
+            )
+            if journal is not None or unreadable:
+                docs = (journal,) if journal is not None else ()
+                return Resolution(None if unreadable else journal, docs, "journal_date", unreadable)
         return Resolution(None, (), None)
 
     def resolve_document(self, reference: str) -> DocumentRecord | None:
-        """Return the one document ``reference`` names, or ``None`` if none or several."""
+        """Return the one document ``reference`` names.
+
+        ``None`` if there is none, if there are several, or if an unreadable file
+        holds the name.
+        """
         return self.resolve(reference).doc
 
     def blocks_with_id(self, uuid: str) -> list[BlockHandle]:
@@ -613,6 +723,10 @@ class GraphIndex:
         """
         kind, text = parse_block_ref(reference)
         if kind == "uuid":
+            if text in self._blocked_ids:
+                # The id was last seen in a file that cannot be read now. A block
+                # with the same id elsewhere is not known to be the one meant.
+                return None, "document_unavailable"
             hits = self.blocks_with_id(text)
             if not hits:
                 return None, "block_not_found"

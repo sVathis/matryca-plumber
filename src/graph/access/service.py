@@ -33,7 +33,7 @@ from ...utils.platform_lock import flock_available, flock_degradation_allowed
 from ..safety.write_policy import is_graph_read_only
 from . import CONTRACT_VERSION
 from .index import MAX_DOCUMENT_BYTES, BlockHandle, GraphIndex, Resolution, UnavailableDocument
-from .model import BlockRecord, DocumentRecord, property_key
+from .model import BlockRecord, DocumentRecord, parse_block_ref, property_key
 from .query import (
     SUPPORTED_FILTERS,
     DateRange,
@@ -462,14 +462,47 @@ def _fit_block(item: dict[str, Any], allowance: int) -> dict[str, Any]:
     return minimal
 
 
+def _clip_identity(entry: dict[str, Any], key: str, width: int = 512) -> None:
+    """Shorten a string that identifies something, without losing what it identifies.
+
+    The start of the string stays, with its full length and the SHA-256 of the
+    whole string, so the entry can still be told apart from every other and
+    matched against the original where it is written.
+    """
+    value = entry.get(key)
+    if isinstance(value, str) and len(value) > width:
+        entry[key] = value[:width]
+        entry[f"{key}_truncated"] = True
+        entry[f"{key}_chars"] = len(value)
+        entry[f"{key}_sha256"] = hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()
+        _mark(entry, key)
+
+
+def _kept(entry: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    """The named fields of ``entry`` together with the markers that belong to them."""
+    suffixes = ("", "_truncated", "_chars", "_sha256", "_total")
+    return {
+        key + suffix: entry[key + suffix]
+        for key in keys
+        for suffix in suffixes
+        if key + suffix in entry
+    }
+
+
 def _fit_document(entry: dict[str, Any], allowance: int) -> dict[str, Any]:
-    """Cut a document entry down (page properties, aliases, candidates) until it fits."""
+    """Cut a document entry down (page properties, aliases, candidates) until it fits.
+
+    The path, kind, status and revision always stay, and so does the reference the
+    caller asked for, shortened if it is itself too long.
+    """
     if json_bytes(entry) <= allowance:
         return entry
     steps: list[Callable[[], None]] = [
         lambda: _trim_properties(entry, "page_properties", 2000),
         lambda: _trim_properties(entry, "page_properties", 200),
         lambda: _trim_list(entry, "page_properties", allowance),
+        lambda: _clip_identity(entry, "requested"),
+        lambda: _clip_identity(entry, "title"),
         lambda: _trim_list(entry, "aliases", allowance),
         lambda: _trim_list(entry, "candidates", allowance),
     ]
@@ -477,24 +510,109 @@ def _fit_document(entry: dict[str, Any], allowance: int) -> dict[str, Any]:
         step()
         if json_bytes(entry) <= allowance:
             return entry
-    minimal = {key: entry[key] for key in ("path", "kind", "status", "sha256") if key in entry}
+    minimal = _kept(
+        entry, ("requested", "path", "kind", "journal_date", "status", "reason", "sha256")
+    )
+    minimal["oversized"] = True
+    minimal["truncated_fields"] = ["all"]
+    return minimal
+
+
+_REFERENCE_IDENTITY = ("uuid", "name", "path", "status", "exists", "via")
+
+
+def _is_reference(entry: dict[str, Any]) -> bool:
+    """Whether ``entry`` is a linked page, a cited block, an attachment or a linking document."""
+    return (
+        "uuid" in entry
+        or ("name" in entry and "resolved" in entry)
+        or ("path" in entry and "exists" in entry)
+        or (entry.get("via") == "page_property" and "ref" not in entry)
+    )
+
+
+def _minimal_document(document: Any) -> Any:
+    if not isinstance(document, dict):
+        return document
+    return {key: document[key] for key in ("path", "kind", "sha256") if key in document}
+
+
+def _fit_reference(entry: dict[str, Any], allowance: int) -> dict[str, Any]:
+    """Cut a reference entry down without losing which reference it is.
+
+    Whatever else goes, these stay: the page name, block id or attachment path
+    (shortened with its length and SHA-256 if it is itself too long), the status,
+    the path of the document it resolves to, and the first place it was found,
+    where the original can be read in full.
+    """
+    if json_bytes(entry) <= allowance:
+        return entry
+
+    def shrink_resolved() -> None:
+        resolved = entry.get("resolved")
+        if isinstance(resolved, dict) and "ref" in resolved:
+            room = allowance - json_bytes({**entry, "resolved": None})
+            entry["resolved"] = _fit_block(resolved, max(room, 0))
+            _mark(entry, "resolved")
+
+    def trim_origins(keep: int | None) -> None:
+        origins = entry.get("from")
+        if not isinstance(origins, list) or len(origins) <= 1:
+            return
+        total = entry.get("from_total", len(origins))
+        if keep is None:
+            room = allowance - json_bytes({**entry, "from": origins[:1]})
+            keep = 1
+            for origin in origins[1:]:
+                room -= json_bytes(origin) + 1
+                if room < 0:
+                    break
+                keep += 1
+        if keep < len(origins):
+            entry["from"] = origins[:keep]
+            entry["from_truncated"] = True
+            entry["from_total"] = total
+            _mark(entry, "from")
+
+    def reduce_documents() -> None:
+        for key in ("resolved", "document"):
+            value = entry.get(key)
+            if isinstance(value, dict) and "ref" not in value:
+                entry[key] = _minimal_document(value)
+                _mark(entry, key)
+
+    steps: list[Callable[[], None]] = [
+        shrink_resolved,
+        lambda: _clip_identity(entry, "name"),
+        lambda: _clip_identity(entry, "path"),
+        lambda: trim_origins(None),
+        reduce_documents,
+        lambda: trim_origins(1),
+    ]
+    for step in steps:
+        step()
+        if json_bytes(entry) <= allowance:
+            return entry
+    minimal = _kept(entry, (*_REFERENCE_IDENTITY, "from"))
+    for key in ("resolved", "document"):
+        value = entry.get(key)
+        if isinstance(value, dict):
+            minimal[key] = _fit_block(value, 0) if "ref" in value else _minimal_document(value)
+        elif key in entry:
+            minimal[key] = value
     minimal["oversized"] = True
     minimal["truncated_fields"] = ["all"]
     return minimal
 
 
 def _fit(entry: dict[str, Any], allowance: int) -> dict[str, Any]:
-    """Cut any listed entry down; blocks and documents have their own order of cuts."""
+    """Cut any listed entry down; each kind of entry keeps what identifies it."""
     if json_bytes(entry) <= allowance:
         return entry
-    if "page_properties" in entry or "candidates" in entry:
+    if _is_reference(entry):
+        return _fit_reference(entry, allowance)
+    if "page_properties" in entry or "candidates" in entry or "requested" in entry:
         return _fit_document(entry, allowance)
-    if "resolved" in entry and isinstance(entry["resolved"], dict):
-        # A referenced block carried inside a reference entry.
-        room = allowance - json_bytes({**entry, "resolved": None, "from": []})
-        entry["resolved"] = _fit_block(entry["resolved"], max(room // 2, 256))
-        if json_bytes(entry) <= allowance:
-            return entry
     return _fit_block(entry, allowance)
 
 
@@ -814,6 +932,31 @@ class _Overflow(Exception):
     """A subtree did not fit the byte budget while being built without truncation."""
 
 
+# Bytes a node gains after it has been measured: the ``children`` key with its
+# brackets, and the two markers set when some of its children are left out.
+_CHILDREN_KEY_BYTES = json_bytes({"children": []}) + 1
+_CHILDREN_CUT_BYTES = json_bytes({"children_truncated": True, "children_total": 10**12}) + 1
+# Bytes a document entry gains when its text or outline is attached: the keys,
+# the line numbers and the description of a line returned in pieces.
+_ENTRY_CONTENT_BYTES = (
+    json_bytes(
+        {
+            "markdown": "",
+            "markdown_lines": {"start": 10**9, "end": 10**9},
+            "truncated": False,
+            "markdown_partial": {
+                "first_line_from_char": 10**9,
+                "last_line_to_char": 10**9,
+                "last_line_chars": 10**9,
+            },
+            "outline": [],
+            "outline_from_line": 10**9,
+        }
+    )
+    + 8
+)
+
+
 def _outline_node(
     doc: DocumentRecord,
     compiler: QueryCompiler,
@@ -833,14 +976,22 @@ def _outline_node(
     block = doc.blocks[number]
     item = render_block(BlockHandle(doc, block), compiler, "summary")
     item.pop("document", None)
-    if not budget.take(item):
+    expands = max_depth is None or block.depth < max_depth
+    # What is added to the node below is paid for here, before any of it is added,
+    # so the sum of all charges is never less than the serialized outline.
+    later = 0
+    if expands:
+        later = _CHILDREN_KEY_BYTES + (_CHILDREN_CUT_BYTES if block.children else 0)
+    cost = json_bytes(item) + 1 + later
+    if cost > budget.left:
         if strict:
             raise _Overflow
         if not force:
             return None
-        item = _fit_block(item, max(budget.left - 1, 0))
-        budget.charge(item)
-    if max_depth is None or block.depth < max_depth:
+        item = _fit_block(item, max(budget.left - 1 - later, 0))
+        cost = json_bytes(item) + 1 + later
+    budget.left -= cost
+    if expands:
         children: list[dict[str, Any]] = []
         for child in block.children:
             node = _outline_node(doc, compiler, child, max_depth, budget, strict, False)
@@ -1003,33 +1154,23 @@ def read_pages(
             if found is not None and found.doc is not None:
                 targets.append((str(ref), found.doc, None))
                 continue
+            if found is not None and found.blocked and not found.ambiguous:
+                # The file is there but could not be read: not the same as a missing
+                # page, and not answered by another page that has the name as an alias.
+                held = found.unavailable[0]
+                targets.append((str(ref), None, {"requested": ref, **held.describe()}))
+                continue
             if found is not None and found.ambiguous:
                 several: dict[str, Any] = {
                     "requested": ref,
                     "status": "ambiguous",
                     "matched_via": found.tier,
-                    "candidates": [describe_document(d) for d in found.candidates],
+                    "candidates": [
+                        *(describe_document(d) for d in found.candidates),
+                        *(u.describe() for u in found.unavailable),
+                    ],
                 }
                 targets.append((str(ref), None, several))
-                continue
-            unreadable = index.unavailable_named(ref) if isinstance(ref, str) else []
-            if len(unreadable) == 1:
-                # The file is there but could not be read: not the same as a missing page.
-                targets.append((str(ref), None, {"requested": ref, **unreadable[0].describe()}))
-                continue
-            if unreadable:
-                targets.append(
-                    (
-                        str(ref),
-                        None,
-                        {
-                            "requested": ref,
-                            "status": "ambiguous",
-                            "matched_via": "unavailable",
-                            "candidates": [u.describe() for u in unreadable],
-                        },
-                    )
-                )
                 continue
             day = index.layout.parse_date_reference(ref) if isinstance(ref, str) else None
             missing: dict[str, Any] = {"requested": ref, "status": "missing"}
@@ -1067,12 +1208,14 @@ def read_pages(
         line, char = (line_offset, char_offset) if at == doc_offset else (1, 0)
         entry = absent if doc is None else {**_document_entry(doc), "requested": requested}
         assert entry is not None
-        if not room.take(entry):
+        # Text or an outline attached below adds keys to the entry; pay for them now.
+        later = 0 if doc is None or content == "none" else _ENTRY_CONTENT_BYTES
+        if json_bytes(entry) + 1 + later > room.left:
             if items:
                 stop(at, line, char, "response_bytes")
                 break
-            entry = _fit_document(entry, max(room.left - 1, 0))
-            room.charge(entry)
+            entry = _fit_document(entry, max(room.left - 1 - later, 0))
+        room.left -= json_bytes(entry) + 1 + later
         if doc is None:
             items.append(entry)
             continue
@@ -1218,8 +1361,17 @@ def query_blocks(
             break
         handle = matches[position]
         item = render_block(handle, compiler, detail, date_property)
+        own = item.get("markdown")
+        if isinstance(own, str) and not items and len(own) > remaining:
+            # Alone on the page and still over the budget: cut it, and say so. Its
+            # lines are in the item, so the rest can be read with read_pages.
+            item["markdown"], _cut = _clip(own, remaining)
+            item["markdown_truncated"] = True
+            _mark(item, "markdown")
         used = len(item.get("markdown", ""))
-        used += _attach_includes(item, handle, compiler, includes, remaining, date_property)
+        used += _attach_includes(
+            item, handle, compiler, includes, max(remaining - used, 0), date_property
+        )
         if items and used > remaining:
             stopped = "max_chars"
             break
@@ -1292,18 +1444,18 @@ def get_references(
             code, f"the file of {ref!r} exists but could not be read; nothing is returned for it"
         )
     resolution = None if handle is not None else index.resolve(ref)
+    if resolution is not None and resolution.blocked:
+        held = resolution.unavailable[0]
+        return error(
+            "document_unavailable",
+            f"{held.rel_path} exists but could not be read; nothing is returned",
+            path=held.rel_path,
+            reason=held.reason,
+        )
     if resolution is not None and resolution.ambiguous:
         return ambiguous_error(ref, resolution)
     doc = resolution.doc if resolution is not None else None
     if handle is None and doc is None:
-        unreadable = index.unavailable_named(ref)
-        if unreadable:
-            return error(
-                "document_unavailable",
-                f"{unreadable[0].rel_path} exists but could not be read; nothing is returned",
-                path=unreadable[0].rel_path,
-                reason=unreadable[0].reason,
-            )
         return error("reference_not_found", f"no page, journal or block matches {ref!r}")
 
     head: dict[str, Any] = {
@@ -1481,7 +1633,6 @@ def resolve_reference(index: GraphIndex, reference: str) -> dict[str, Any]:
     if not isinstance(reference, str) or not reference.strip():
         return error("invalid_parameter", "reference must be a non-empty string")
     compiler = QueryCompiler(index)
-    allowance = MAX_RESPONSE_BYTES // (4 * MAX_LISTED)
     matches: list[dict[str, Any]] = []
     handle, code = index.resolve_block(reference)
     if handle is not None:
@@ -1506,11 +1657,14 @@ def resolve_reference(index: GraphIndex, reference: str) -> dict[str, Any]:
     ]
     # Files that exist under this name but could not be read. They are not matches,
     # because nothing of their content is known, and they block creating the page.
-    unreadable = [u.describe() for u in index.unavailable_named(cleaned)]
+    unreadable = [u.describe() for u in resolution.unavailable]
     if code == "document_unavailable" and not unreadable:
-        match = cleaned.split("#L", 1)[0]
-        blocked = index.unavailable(match)
-        unreadable = [blocked.describe()] if blocked else []
+        kind, block_text = parse_block_ref(reference)
+        if kind == "uuid":
+            unreadable = [u.describe() for u in index.unavailable_with_block_id(block_text)]
+        else:
+            blocked = index.unavailable(block_text.split("#L", 1)[0])
+            unreadable = [blocked.describe()] if blocked else []
     day = index.layout.parse_date_reference(cleaned)
     journal: dict[str, Any] | None = None
     if day is not None:
@@ -1524,6 +1678,8 @@ def resolve_reference(index: GraphIndex, reference: str) -> dict[str, Any]:
             "readable": readable,
         }
     result: dict[str, Any] = {"reference": reference}
+    # Half of a response for the matches, shared between those that are listed.
+    allowance = MAX_RESPONSE_BYTES // 2 // max(min(len(matches), MAX_LISTED), 1)
     _capped(result, "matches", (_fit(m, allowance) for m in matches))
     _capped(result, "similar", similar)
     _capped(result, "unavailable", unreadable)

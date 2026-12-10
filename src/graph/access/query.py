@@ -405,6 +405,12 @@ class QueryCompiler:
     def _f_page(self, value: Any, _depth: int) -> Predicate:
         name = self._name(value, "page")
         resolution = self.index.resolve(name)
+        if resolution.blocked:
+            paths = ", ".join(u.rel_path for u in resolution.unavailable)
+            raise QueryError(
+                "document_unavailable",
+                f"{name!r} names a file that exists but could not be read: {paths}",
+            )
         if resolution.ambiguous:
             paths = ", ".join(d.rel_path for d in resolution.candidates)
             raise QueryError("page_ambiguous", f"{name!r} matches several documents: {paths}")

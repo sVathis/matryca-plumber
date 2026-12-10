@@ -760,6 +760,15 @@ def create_page(
                     "invalid_parameter", "that title is a journal date; use journal_date"
                 )
             resolution = index.resolve(cleaned)
+            if resolution.blocked and resolution.tier in _CREATING_TIERS:
+                held = resolution.unavailable[0]
+                raise MutationError(
+                    "document_unavailable",
+                    f"{held.rel_path} holds that name but could not be read ({held.reason}); "
+                    "nothing is created",
+                    path=held.rel_path,
+                    reason=held.reason,
+                )
             taken = resolution.candidates if resolution.tier in _CREATING_TIERS else ()
             existing = taken[0] if taken else None
             rel = index.layout.page_relpath_for_title(cleaned)
@@ -828,6 +837,18 @@ def append_blocks(
             extra: dict[str, Any] = {"parent": parent.persisted_id or parent.locator}
         else:
             resolution = index.resolve(target)
+            if resolution.blocked:
+                # A file that holds this name exists but could not be read. It is not
+                # a missing journal, and no other page is written in its place, even
+                # one that has the name as an alias.
+                held = resolution.unavailable[0]
+                raise MutationError(
+                    "document_unavailable",
+                    f"{held.rel_path} exists but could not be read ({held.reason}); "
+                    "nothing is written",
+                    path=held.rel_path,
+                    reason=held.reason,
+                )
             if resolution.ambiguous:
                 raise MutationError(
                     "target_ambiguous",
@@ -836,16 +857,6 @@ def append_blocks(
                 )
             doc = resolution.doc
             if doc is None:
-                blocked = index.unavailable_named(target)
-                if blocked:
-                    # The file exists but could not be read; it is not a missing journal.
-                    raise MutationError(
-                        "document_unavailable",
-                        f"{blocked[0].rel_path} exists but could not be read "
-                        f"({blocked[0].reason}); nothing is written",
-                        path=blocked[0].rel_path,
-                        reason=blocked[0].reason,
-                    )
                 day = index.layout.parse_date_reference(target)
                 if day is None or _is_locator(target):
                     raise MutationError(
